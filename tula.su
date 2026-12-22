@@ -1,0 +1,2518 @@
+# tula.su - small interactive 2D CAD, written in USSR on a Petersburg canvas.
+# Geometry, snapping, the view, the grid, DXF reading/writing and rendering
+# are USSR code; Petersburg only draws the retained shapes it is handed.
+#
+# Public API:
+#   tulainitialize(canvas): window status filename -> creates the canvas
+#   tulatool(r): name            -> selects a geometry or annotation tool
+#   tulaclick(r): canvas x y     -> canvas "pointer" callback body
+#   tulamenu(r): canvas x y      -> canvas "menu" callback body (right-click)
+#   tulasave(r):                 -> writes the DXF named by the filename box
+#   tulaload(r):                 -> reads the DXF named by the filename box
+#   tulawheel(r): canvas x y dir -> canvas "wheel" callback body (zoom at x, y)
+#   tulazoom(r): factor          -> zoom about the canvas center
+#   tulapan(r): dx dy            -> move the view by dx, dy canvas pixels
+#   tulafit(r):                  -> fit the whole drawing in the canvas
+#   tulatoolbar(toolbar): window -> toolbar wired to every command above
+#   tulakey(r): window key       -> window "key" callback body: arrows pan,
+#                                   + / - zoom, F fits, Escape cancels
+#
+# World coordinates are drawing units with y up. The view maps a world point
+# to canvas pixels as  sx = ox + x * scale,  sy = oy - y * scale.
+# Entities are vectors:
+#   ["LINE", x1, y1, x2, y2]          ["CIRCLE", cx, cy, r]
+#   ["ARC", cx, cy, r, start, end]    (degrees, counter-clockwise)
+#   ["POLYLINE", closed, points]      (points = [x0, y0, x1, y1, ...])
+#   ["SPLINE", degree, control points] (control points are a flat x/y vector)
+#   ["POINT", x, y]                   ["TEXT", x, y, height, text]
+#   ["DIM", type, x1, y1, x2, y2, x3, y3, text]
+# Hash keys: tula_window tula_status tula_path tula_canvas tula_entities
+# tula_tool tula_anchor tula_view ([ox, oy, scale]) tula_fitted tula_step
+# tula_snap_grid/entity/end/cross (toolbar snap switches)
+# tula_buttons tula_button_names (toolbar buttons, see tulatoolbar).
+$once
+$include "../petersburg/petersburg.su"
+$include "../petersburg/filedialog.su"
+$include "../petersburg/savechanges.su"
+$include "../petersburg/printpreview.su"
+$include "../petersburg/recent.su"
+$include "../petersburg/scrollbar.su"
+$include "../libs/strings.su"
+$include "../libs/math.su"
+
+# the select tool (see tula_sel_finish)
+$define TULA_SELECT_HELP "SELECT: click an object, or drag a box (left to right: inside it, right to left: touching it); DELETE erases"
+$define TULA_SELECT_INK 2003199
+$define TULA_PICK_PIXELS 6
+$define TULA_GRID_STEP 5
+$define TULA_BACKGROUND 16448250
+$define TULA_GRID_MINOR 15592941
+$define TULA_GRID_MAJOR 14474460
+$define TULA_INK 1591684
+$define TULA_TEXT_INK 4876918
+$define TULA_LABEL_HEIGHT 2.5
+$define TULA_ANCHOR 13387063
+# The grid covers this many canvas pixels so it survives window resizes.
+$define TULA_EXTENT_X 4096
+$define TULA_EXTENT_Y 2304
+# Zoom limits in pixels per drawing unit.
+$define TULA_MIN_SCALE 0.001
+$define TULA_MAX_SCALE 1000.0
+$define TULA_MAX_ENTITIES 10000
+# Toolbar and keyboard pan step in canvas pixels.
+$define TULA_PAN_STEP 100
+$include "more.su"
+$include "scope.su"
+$include "annotations.su"
+$include "../petersburg/manual-events.su"
+
+tula_floor(r): x [
+    str_trunc(_tf_t): x
+    if(_): {_tf_t > x} [
+        set(_tf_t): {_tf_t - 1}
+    ]
+    set(r): _tf_t
+]
+
+# Grid step in drawing units for a scale: 1-2-5 multiples of 5 units so
+# minor lines stay 10 to 100 pixels apart at every zoom level.
+tula_grid_step(r): scale [
+    set(r): TULA_GRID_STEP
+    set(_tgs_k): 0
+    while(_): {r * scale < 10 && _tgs_k < 60} [
+        set(_tgs_m): {_tgs_k % 3}
+        if(_): {_tgs_m = 1} [
+            set(r): {r * 2.5}
+        ]
+        else(_): [
+            set(r): {r * 2}
+        ]
+        set(_tgs_k): {_tgs_k + 1}
+    ]
+    set(_tgs_k): 0
+    while(_): {r * scale > 100 && _tgs_k < 60} [
+        set(_tgs_m): {_tgs_k % 3}
+        if(_): {_tgs_m = 1} [
+            set(r): {r / 2.5}
+        ]
+        else(_): [
+            set(r): {r / 2}
+        ]
+        set(_tgs_k): {_tgs_k + 1}
+    ]
+]
+
+tula_snap(r): value [
+    set(r): value
+    set(_tsn_grid): tula_snap_grid?
+    if(_): {_tsn_grid = true} [
+        set(_tsn_step): tula_step?
+        tula_floor(_tsn_k): {value / _tsn_step + 0.5}
+        set(r): {_tsn_k * _tsn_step}
+    ]
+]
+
+# Apply enabled object snaps within ten screen pixels; the enabled grid is
+# the fallback, while the cursor remains completely free with no switches on.
+tula_pick_point(r): rawx rawy scale [
+    set(r): ""
+    tula_snap(sx): rawx
+    tula_snap(sy): rawy
+    tl_gui_point(pt): rawx rawy sx sy scale
+    at(px): pt 0
+    at(py): pt 1
+    vec(_tpp_modes): ""
+    set(_tpp_entity): tula_snap_entity?
+    set(_tpp_end): tula_snap_end?
+    set(_tpp_cross): tula_snap_cross?
+    if(_): {_tpp_entity = true} [ push(_): _tpp_modes "near" ]
+    if(_): {_tpp_end = true} [ push(_): _tpp_modes "end" ]
+    if(_): {_tpp_cross = true} [ push(_): _tpp_modes "int" ]
+    len(_tpp_count): _tpp_modes
+    if(_): {_tpp_count > 0} [
+        tl_gui_doc(doc):
+        set(_tpp_entities): tula_entities?
+        btput(_): doc "entities" _tpp_entities
+        tl_osnap(snap): doc rawx rawy {10.0 / scale} _tpp_modes null
+        if(_): {snap != null} [
+            at(px): snap 0
+            at(py): snap 1
+        ]
+    ]
+    vec(r): ""
+    push(_): r px
+    push(_): r py
+]
+
+tula_set_status(r): text [
+    set(_tss_w): tula_status?
+    settext(_): _tss_w text
+    set(r): 0
+]
+
+# Puts the world origin at the canvas's bottom-left corner the first time the
+# canvas has a laid-out size (layout happens when the window first renders).
+tula_fit_view(r): [
+    set(r): false
+    set(_tfv_done): tula_fitted?
+    if(_): {_tfv_done = false} [
+        set(_tfv_canvas): tula_canvas?
+        getheight(_tfv_h): _tfv_canvas
+        if(_): {_tfv_h > 0} [
+            set(_tfv_v): tula_view?
+            set(_tfv_v): 1 {_tfv_h - 1}
+            set(tula_fitted): true!
+            set(r): true
+        ]
+    ]
+]
+
+tula_to_screen_x(r): x [
+    set(_tsx_v): tula_view?
+    at(_tsx_ox): _tsx_v 0
+    at(_tsx_s): _tsx_v 2
+    set(r): {_tsx_ox + x * _tsx_s}
+]
+
+tula_to_screen_y(r): y [
+    set(_tsy_v): tula_view?
+    at(_tsy_oy): _tsy_v 1
+    at(_tsy_s): _tsy_v 2
+    set(r): {_tsy_oy - y * _tsy_s}
+]
+
+tula_draw_grid(r): canvas [
+    set(_tg_v): tula_view?
+    at(_tg_ox): _tg_v 0
+    at(_tg_oy): _tg_v 1
+    at(_tg_s): _tg_v 2
+    tula_grid_step(_tg_world): _tg_s
+    set(tula_step): _tg_world!
+    set(_tg_step): {_tg_world * _tg_s}
+    # world grid indexes visible in the canvas extent
+    tula_floor(_tg_i0): {(0 - _tg_ox) / _tg_step}
+    tula_floor(_tg_i1): {(TULA_EXTENT_X - _tg_ox) / _tg_step}
+    set(_tg_i): _tg_i0
+    while(_): {_tg_i <= _tg_i1 + 1} [
+        set(_tg_px): {_tg_ox + _tg_i * _tg_step}
+        set(_tg_color): TULA_GRID_MINOR
+        if(_): {_tg_i % 4 = 0} [
+            set(_tg_color): TULA_GRID_MAJOR
+        ]
+        canvasline(_): canvas _tg_px 0 _tg_px TULA_EXTENT_Y _tg_color
+        set(_tg_i): {_tg_i + 1}
+    ]
+    tula_floor(_tg_j0): {(_tg_oy - TULA_EXTENT_Y) / _tg_step}
+    tula_floor(_tg_j1): {_tg_oy / _tg_step}
+    set(_tg_j): _tg_j0
+    while(_): {_tg_j <= _tg_j1 + 1} [
+        set(_tg_py): {_tg_oy - _tg_j * _tg_step}
+        set(_tg_color): TULA_GRID_MINOR
+        if(_): {_tg_j % 4 = 0} [
+            set(_tg_color): TULA_GRID_MAJOR
+        ]
+        canvasline(_): canvas 0 _tg_py TULA_EXTENT_X _tg_py _tg_color
+        set(_tg_j): {_tg_j + 1}
+    ]
+    set(r): 0
+]
+
+tula_draw_entity(r): canvas entity ink tink [
+    at(_te_kind): entity 0
+    set(_tev): tula_view?
+    at(_te_s): _tev 2
+    if(_): {_te_kind = "LINE"} [
+        at(_te_a): entity 1
+        at(_te_b): entity 2
+        at(_te_c): entity 3
+        at(_te_d): entity 4
+        tula_to_screen_x(_te_x1): _te_a
+        tula_to_screen_y(_te_y1): _te_b
+        tula_to_screen_x(_te_x2): _te_c
+        tula_to_screen_y(_te_y2): _te_d
+        canvasline(_): canvas _te_x1 _te_y1 _te_x2 _te_y2 ink
+    ]
+    elif(_): {_te_kind = "CIRCLE" || _te_kind = "ARC"} [
+        at(_te_a): entity 1
+        at(_te_b): entity 2
+        at(_te_c): entity 3
+        tula_to_screen_x(_te_x1): _te_a
+        tula_to_screen_y(_te_y1): _te_b
+        if(_): {_te_kind = "CIRCLE"} [
+            canvascircle(_): canvas _te_x1 _te_y1 {_te_c * _te_s} ink
+        ]
+        else(_): [
+            # Screen y grows downward, but sy = oy - y * scale flips it back,
+            # so DXF's counter-clockwise angles carry over unchanged.
+            at(_te_start): entity 4
+            at(_te_end): entity 5
+            canvasarc(_): canvas _te_x1 _te_y1 {_te_c * _te_s} _te_start _te_end ink
+        ]
+    ]
+    elif(_): {_te_kind = "POLYLINE"} [
+        at(_te_closed): entity 1
+        at(_te_pts): entity 2
+        len(_te_n): _te_pts
+        set(_te_i): 2
+        if(_): {_te_n >= 2} [
+            at(_te_a): _te_pts 0
+            at(_te_b): _te_pts 1
+            tula_to_screen_x(_te_x1): _te_a
+            tula_to_screen_y(_te_y1): _te_b
+            set(_te_fx): _te_x1
+            set(_te_fy): _te_y1
+        ]
+        while(_): {_te_i + 1 < _te_n} [
+            at(_te_a): _te_pts _te_i
+            at(_te_b): _te_pts {_te_i + 1}
+            tula_to_screen_x(_te_x2): _te_a
+            tula_to_screen_y(_te_y2): _te_b
+            canvasline(_): canvas _te_x1 _te_y1 _te_x2 _te_y2 ink
+            set(_te_x1): _te_x2
+            set(_te_y1): _te_y2
+            set(_te_i): {_te_i + 2}
+        ]
+        if(_): {_te_closed && _te_n >= 6} [
+            canvasline(_): canvas _te_x1 _te_y1 _te_fx _te_fy ink
+        ]
+    ]
+    elif(_): {_te_kind = "POINT"} [
+        at(_te_a): entity 1
+        at(_te_b): entity 2
+        tula_to_screen_x(_te_x1): _te_a
+        tula_to_screen_y(_te_y1): _te_b
+        canvasline(_): canvas {_te_x1 - 3} {_te_y1 - 3} {_te_x1 + 3} {_te_y1 + 3} ink
+        canvasline(_): canvas {_te_x1 - 3} {_te_y1 + 3} {_te_x1 + 3} {_te_y1 - 3} ink
+    ]
+    elif(_): {_te_kind = "TEXT"} [
+        at(_te_a): entity 1
+        at(_te_b): entity 2
+        at(_te_h): entity 3
+        at(_te_text): entity 4
+        tula_to_screen_x(_te_x1): _te_a
+        tula_to_screen_y(_te_y1): _te_b
+        tula_drafting_label(_): canvas _te_x1 _te_y1 {_te_h * _te_s} _te_text tink
+    ]
+    set(r): 0
+]
+
+# Rebuilds the whole canvas display list from the drawing state.
+tula_redraw(r): [
+    set(_trd_canvas): tula_canvas?
+    tl_background(_trd_bg):
+    canvasclear(_): _trd_canvas _trd_bg
+    tula_draw_grid(_): _trd_canvas
+    set(_trd_entities): tula_entities?
+    len(_trd_n): _trd_entities
+    set(_trd_i): 0
+    while(_): {_trd_i < _trd_n} [
+        at(_trd_e): _trd_entities _trd_i
+        tl_draw(_): _trd_canvas _trd_e
+        set(_trd_i): {_trd_i + 1}
+    ]
+    set(_trd_anchor): tula_anchor?
+    len(_trd_has): _trd_anchor
+    if(_): {_trd_has >= 2} [
+        set(_trd_i): 0
+        set(_trd_tool): tula_tool?
+        if(_): {_trd_tool = "line" || _trd_tool = "spline"} [
+            set(_trd_i): {_trd_has - 2}
+        ]
+        at(_trd_ax): _trd_anchor _trd_i
+        at(_trd_ay): _trd_anchor {_trd_i + 1}
+        tula_to_screen_x(_trd_px): _trd_ax
+        tula_to_screen_y(_trd_py): _trd_ay
+        canvasline(_): _trd_canvas {_trd_px - 5} _trd_py {_trd_px + 5} _trd_py TULA_ANCHOR
+        canvasline(_): _trd_canvas _trd_px {_trd_py - 5} _trd_px {_trd_py + 5} TULA_ANCHOR
+    ]
+    # the crosshair and the preview of what is being drawn (scope.su), over
+    # the drawing kept for the moves that redraw only them
+    tula_sel_draw(_): _trd_canvas
+    tula_bars_draw(_): _trd_canvas
+    set(_trd_fast): tula_fast?
+    if(_): {_trd_fast = true} [ canvaskeep(_): _trd_canvas ]
+    tsc_overlay(_): _trd_canvas
+    set(r): 0
+]
+
+tulainitialize(canvas): window status filename [
+    set(pp_dialog): null!
+    tsc_state(_):
+    set(tula_window): window!
+    set(tula_quitting): false!
+    set(tula_filemenu): 0!
+    # canvaspen draws line weights; tula_scope_on turns it on where the
+    # runtime has it
+    set(tula_pen): false!
+    set(tula_ltmenu): 0!
+    # a scrollbar thumb being dragged ("h", "v" or ""), where it was taken,
+    # and the extent it showed then
+    set(tula_bar): ""!
+    set(tula_bar_grab): 0!
+    # the select tool's box: on while the button is down, from where
+    set(tula_sel_on): false!
+    vec(_ti_from): ""
+    set(tula_sel_from): _ti_from!
+    vec(_ti_ext): ""
+    set(tula_bar_ext): _ti_ext!
+    set(tula_lwmenu): 0!
+    set(tula_status): status!
+    set(tula_path): filename!
+    canvas(canvas): window
+    set(tula_canvas): canvas!
+    vec(_ti_entities): ""
+    set(tula_entities): _ti_entities!
+    tl_doc_new(_ti_doc):
+    set(tula_doc): _ti_doc!
+    set(tula_label_text): ""!
+    tula_drafting_font(font):
+    set(tula_draft_font): font!
+    vec(_ti_anchor): ""
+    set(tula_anchor): _ti_anchor!
+    set(tula_tool): ""!
+    set(tula_step): TULA_GRID_STEP!
+    set(tula_snap_grid): false!
+    set(tula_snap_entity): false!
+    set(tula_snap_end): false!
+    set(tula_snap_cross): false!
+    # 5 pixels per unit, origin near the bottom-left; tula_fit_view moves it
+    # to the real bottom-left once the canvas has been laid out.
+    vec(_ti_view): ""
+    push(_): _ti_view 0
+    push(_): _ti_view 700
+    push(_): _ti_view 5
+    set(tula_view): _ti_view!
+    set(tula_fitted): false!
+    vec(_ti_buttons): ""
+    set(tula_buttons): _ti_buttons!
+    vec(_ti_names): ""
+    set(tula_button_names): _ti_names!
+    tula_mark_saved(_):
+    tula_redraw(_):
+    tula_set_status(_): "Choose a tool; cursor snapping is off"
+]
+
+tula_tool_body(r): name [
+    set(r): 0
+    set(previous): tula_tool?
+    tula_fit_view(_tt_fitted):
+    if(_): _tt_fitted [
+        tula_redraw(_):
+    ]
+    tula_annotation_tool(annotation): name
+    if(_): {annotation = false && name != "line" && name != "circle" && name != "arc" && name != "spline" && name != "select"} [
+        tula_set_status(_): "Unknown drawing tool"
+        return(_): r
+    ]
+    set(tula_tool): name!
+    tula_mark_tool(_): name
+    set(_tt_anchor): tula_anchor?
+    vec(_tt_none): ""
+    set(tula_anchor): _tt_none!
+    if(_): {name = "select"} [
+        tula_set_status(_): TULA_SELECT_HELP
+    ]
+    elif(_): {name = "line"} [
+        tula_set_status(_): "LINE tool: click the first point; right-click to finish"
+    ]
+    elif(_): {name = "circle"} [
+        tula_set_status(_): "CIRCLE tool: click the center"
+    ]
+    elif(_): {name = "arc"} [
+        tula_set_status(_): "CIRCLE SEGMENT: click center, radius, then end angle"
+    ]
+    elif(_): {name = "text"} [
+        tula_set_status(_): "Click to place the text"
+    ]
+    elif(_): {name = "linear dimension"} [
+        tula_set_status(_): "LINEAR DIMENSION: click the first measured point"
+    ]
+    elif(_): {name = "diameter dimension"} [
+        tula_set_status(_): "DIAMETER DIMENSION: click the edge of a circle or hole"
+    ]
+    else(_): [
+        tula_set_status(_): "SPLINE: click at least three points; right-click to finish"
+    ]
+    len(_tt_had): _tt_anchor
+    if(_): {_tt_had > 0} [
+        tula_redraw(_):
+    ]
+    elif(_): {name = "text" || previous = "text"} [
+        tsc_refresh(_):
+    ]
+]
+
+# Shows the active tool as a pressed toolbar button.
+tula_mark_tool(r): name [
+    set(_tmt_buttons): tula_buttons?
+    set(_tmt_names): tula_button_names?
+    len(_tmt_n): _tmt_buttons
+    set(_tmt_i): 0
+    while(_): {_tmt_i < _tmt_n} [
+        at(_tmt_label): _tmt_names _tmt_i
+        at(_tmt_button): _tmt_buttons _tmt_i
+        str_lower(_tmt_lower): _tmt_label
+        tula_annotation_tool(annotation): _tmt_lower
+        if(_): {annotation || _tmt_label = "Select" || _tmt_label = "Line" || _tmt_label = "Circle" || _tmt_label = "Circle Segment" || _tmt_label = "Spline"} [
+            if(_): {_tmt_lower = "circle segment"} [ set(_tmt_lower): "arc" ]
+            setchecked(_): _tmt_button {_tmt_lower = name}
+        ]
+        set(_tmt_i): {_tmt_i + 1}
+    ]
+    set(r): 0
+]
+
+tulatool(result): name [
+    uilock(_):
+    if(_): {name = "text"} [
+        tula_label_prompt(text):
+        if(_): {text = ""} [
+            uiunlock(_):
+            set(result): 0
+            return(result): result
+        ]
+        set(tula_label_text): text!
+    ]
+    tula_tool_body(result): name
+    uiunlock(_):
+]
+
+tula_add_entity(r): entity [
+    set(_tae_entities): tula_entities?
+    len(_tae_count): _tae_entities
+    set(r): {_tae_count < TULA_MAX_ENTITIES}
+    if(_): r [
+        # the linetype and weight picked for new objects
+        set(_tae_doc): tula_doc?
+        tl_take_current(_): _tae_doc entity
+        push(_): _tae_entities entity
+    ]
+]
+
+tula_draw_click(r): x y [
+    set(r): 0
+    set(tool): tula_tool?
+    set(anchor): tula_anchor?
+    len(n): anchor
+    if(_): {tool = "line"} [
+        if(_): {n = 0} [
+            vec(next): ""
+            push(_): next x
+            push(_): next y
+            set(tula_anchor): next!
+            tula_redraw(_):
+            tula_set_status(_): "Line start set; click the next point"
+            return(r): r
+        ]
+        at(ax): anchor 0
+        at(ay): anchor 1
+        if(_): {ax = x && ay = y} [
+            tula_set_status(_): "Line segment endpoints must be different"
+            return(r): r
+        ]
+        tl_line_e(entity): ax ay x y
+        tula_add_entity(added): entity
+        if(_): {added = false} [
+            tula_set_status(_): "Drawing is full"
+            return(r): r
+        ]
+        vec(next): ""
+        push(_): next x
+        push(_): next y
+        set(tula_anchor): next!
+        tula_redraw(_):
+        tula_set_status(_): "Line segment added; click another point or right-click to finish"
+        return(r): r
+    ]
+    if(_): {tool = "spline"} [
+        push(_): anchor x
+        push(_): anchor y
+        set(tula_anchor): anchor!
+        tula_redraw(_):
+        len(n): anchor
+        str_trunc(points): {n / 2}
+        str_from_int(points_text): points
+        concat(message): "Spline point " points_text " set; click more points or right-click to finish"
+        tula_set_status(_): message
+        return(r): r
+    ]
+    if(_): {tool = "arc"} [
+        if(_): {n = 0} [
+            vec(next): ""
+            push(_): next x
+            push(_): next y
+            set(tula_anchor): next!
+            tula_redraw(_):
+            tula_set_status(_): "Arc center set; click a radius point"
+            return(r): r
+        ]
+        at(cx): anchor 0
+        at(cy): anchor 1
+        if(_): {n = 2} [
+            tl_dist(radius): cx cy x y
+            if(_): {radius = 0} [
+                tula_set_status(_): "Arc radius must be greater than zero"
+                return(r): r
+            ]
+            tl_angle(start): cx cy x y
+            push(_): anchor radius
+            push(_): anchor start
+            set(tula_anchor): anchor!
+            tula_redraw(_):
+            tula_set_status(_): "Arc radius set; click the end angle"
+            return(r): r
+        ]
+        at(radius): anchor 2
+        at(start): anchor 3
+        tl_angle(angle): cx cy x y
+        tl_norm_deg(sweep): {angle - start}
+        if(_): {sweep = 0} [
+            tula_set_status(_): "Arc end angle must differ from its start"
+            return(r): r
+        ]
+        tl_arc_e(entity): cx cy radius start {start + sweep}
+        tula_add_entity(added): entity
+        if(_): {added = false} [
+            tula_set_status(_): "Drawing is full"
+            return(r): r
+        ]
+        vec(none): ""
+        set(tula_anchor): none!
+        tula_redraw(_):
+        tula_set_status(_): "Arc segment added"
+        return(r): r
+    ]
+    if(_): {tool = "circle"} [
+        if(_): {n = 0} [
+            vec(next): ""
+            push(_): next x
+            push(_): next y
+            set(tula_anchor): next!
+            tula_redraw(_):
+            tula_set_status(_): "Circle center set; click the radius"
+            return(r): r
+        ]
+        at(cx): anchor 0
+        at(cy): anchor 1
+        tl_dist(radius): cx cy x y
+        if(_): {radius = 0} [
+            tula_set_status(_): "Circle radius must be greater than zero"
+            return(r): r
+        ]
+        tl_circle_e(entity): cx cy radius
+        tula_add_entity(added): entity
+        if(_): {added = false} [
+            tula_set_status(_): "Drawing is full"
+            return(r): r
+        ]
+        vec(none): ""
+        set(tula_anchor): none!
+        tula_redraw(_):
+        set(entities): tula_entities?
+        len(count): entities
+        str_from_int(count_text): count
+        concat(message): "Circle added; " count_text " object(s)"
+        tula_set_status(_): message
+    ]
+]
+
+tula_click_body(r): canvas x y [
+    set(r): 0
+    set(_tc_canvas): tula_canvas?
+    if(_): {canvas != _tc_canvas} [ return(r): r ]
+    tula_bar_press(onbar): x y
+    if(_): onbar [ return(r): r ]
+    tula_fit_view(fitted):
+    if(_): fitted [ tula_redraw(_): ]
+    set(tool): tula_tool?
+    if(_): {tool = ""} [
+        tula_set_status(_): "Choose SELECT, LINE, CIRCLE, CIRCLE SEGMENT or SPLINE first"
+        return(r): r
+    ]
+    if(_): {tool = "select"} [
+        vec(from): ""
+        push(_): from x
+        push(_): from y
+        set(tula_sel_from): from!
+        set(tula_sel_on): true!
+        return(r): r
+    ]
+    set(v): tula_view?
+    at(ox): v 0
+    at(oy): v 1
+    at(scale): v 2
+    if(_): {tool = "diameter dimension"} [
+        tula_annotation_click(r): tool {(x - ox) / scale} {(oy - y) / scale}
+        return(r): r
+    ]
+    tula_pick_point(point): {(x - ox) / scale} {(oy - y) / scale} scale
+    at(px): point 0
+    at(py): point 1
+    tula_annotation_tool(annotation): tool
+    if(_): annotation [ tula_annotation_click(r): tool px py ]
+    else(_): [ tula_draw_click(r): px py ]
+]
+
+# Right-click ends the active multi-point line or spline without adding a
+# segment to the cursor; it cancels an unfinished circle or arc.
+tulafinish(r): [
+    set(r): 0
+    set(tool): tula_tool?
+    set(anchor): tula_anchor?
+    len(n): anchor
+    if(_): {tool = "spline" && n >= 6} [
+        str_trunc(points): {n / 2}
+        set(degree): 3
+        if(_): {points = 3} [ set(degree): 2 ]
+        tl_spline(entity): degree anchor
+        tula_add_entity(added): entity
+        if(_): {added = false} [
+            tula_set_status(_): "Drawing is full"
+            return(r): r
+        ]
+        tula_redraw(_):
+        set(entities): tula_entities?
+        len(count): entities
+        str_from_int(count_text): count
+        concat(message): "Spline added; " count_text " object(s)"
+        tula_set_status(_): message
+    ]
+    elif(_): {tool = "spline" && n > 0} [
+        tula_set_status(_): "Spline needs at least three points"
+    ]
+    elif(_): {tool = "line" && n > 0} [
+        tula_set_status(_): "Line sequence finished"
+    ]
+    elif(_): {tool = "arc" && n > 0} [
+        tula_set_status(_): "Arc segment cancelled"
+    ]
+    elif(_): {tool = "circle" && n > 0} [
+        tula_set_status(_): "Circle cancelled"
+    ]
+    vec(none): ""
+    set(tula_anchor): none!
+    tula_redraw(_):
+]
+
+tulamenu(r): canvas x y [
+    set(r): 0
+    set(target): tula_canvas?
+    if(_): {canvas = target} [
+        uilock(_):
+        tulafinish(_):
+        uiunlock(_):
+    ]
+]
+
+tulaclick(result): canvas x y [
+    uilock(_):
+    tula_click_body(result): canvas x y
+    uiunlock(_):
+]
+
+# --- view ---------------------------------------------------------------------
+tula_view_status(r): [
+    set(_tvs_v): tula_view?
+    at(_tvs_s): _tvs_v 2
+    set(_tvs_step): tula_step?
+    # 5 pixels per millimeter is 1x; the bitmap font has no "%" glyph.
+    str_from_number(_tvs_zoom): {_tvs_s / 5} 2
+    str_from_number(_tvs_grid): _tvs_step 4
+    concat(_tvs_msg): "Zoom " _tvs_zoom "x | grid " _tvs_grid " mm"
+    tula_set_status(_): _tvs_msg
+    set(r): 0
+]
+
+# Scales the view by factor about canvas point (x, y), which stays put.
+tula_zoom_at(r): factor x y [
+    set(_tz_v): tula_view?
+    at(_tz_ox): _tz_v 0
+    at(_tz_oy): _tz_v 1
+    at(_tz_s): _tz_v 2
+    set(_tz_new): {_tz_s * factor}
+    if(_): {_tz_new < TULA_MIN_SCALE} [
+        set(_tz_new): TULA_MIN_SCALE
+    ]
+    if(_): {_tz_new > TULA_MAX_SCALE} [
+        set(_tz_new): TULA_MAX_SCALE
+    ]
+    set(_tz_f): {_tz_new / _tz_s}
+    set(_tz_v): 0 {x - (x - _tz_ox) * _tz_f}
+    set(_tz_v): 1 {y - (y - _tz_oy) * _tz_f}
+    set(_tz_v): 2 _tz_new
+    tula_redraw(_):
+    tula_view_status(_):
+    set(r): 0
+]
+
+tula_canvas_center(r): [
+    set(_tcc_canvas): tula_canvas?
+    getwidth(_tcc_w): _tcc_canvas
+    getheight(_tcc_h): _tcc_canvas
+    vec(r): ""
+    # Before the first layout the canvas has no size; use the initial area.
+    if(_): {_tcc_w = 0} [
+        set(_tcc_w): 1000
+        set(_tcc_h): 700
+    ]
+    push(_): r {_tcc_w / 2}
+    push(_): r {_tcc_h / 2}
+]
+
+tulawheel(result): canvas x y direction [
+    uilock(_):
+    tula_fit_view(_tw_fitted):
+    set(_tw_factor): 1.25
+    if(_): {direction < 0} [
+        set(_tw_factor): 0.8
+    ]
+    tula_zoom_at(result): _tw_factor x y
+    uiunlock(_):
+]
+
+tulazoom(result): factor [
+    uilock(_):
+    tula_fit_view(_tzm_fitted):
+    tula_canvas_center(_tzm_c):
+    at(_tzm_x): _tzm_c 0
+    at(_tzm_y): _tzm_c 1
+    tula_zoom_at(result): factor _tzm_x _tzm_y
+    uiunlock(_):
+]
+
+tulapan(result): dx dy [
+    uilock(_):
+    tula_fit_view(_tp_fitted):
+    set(_tp_v): tula_view?
+    at(_tp_ox): _tp_v 0
+    at(_tp_oy): _tp_v 1
+    set(_tp_v): 0 {_tp_ox + dx}
+    set(_tp_v): 1 {_tp_oy + dy}
+    tula_redraw(_):
+    tula_view_status(_):
+    set(result): 0
+    uiunlock(_):
+]
+
+# Grows [minx, miny, maxx, maxy] to include point (x, y).
+tula_bounds_add(r): box x y [
+    len(_tba_n): box
+    if(_): {_tba_n = 0} [
+        push(_): box x
+        push(_): box y
+        push(_): box x
+        push(_): box y
+    ]
+    else(_): [
+        at(_tba_a): box 0
+        at(_tba_b): box 1
+        at(_tba_c): box 2
+        at(_tba_d): box 3
+        if(_): {x < _tba_a} [ set(box): 0 x ]
+        if(_): {y < _tba_b} [ set(box): 1 y ]
+        if(_): {x > _tba_c} [ set(box): 2 x ]
+        if(_): {y > _tba_d} [ set(box): 3 y ]
+    ]
+    set(r): 0
+]
+
+# --- the select tool -----------------------------------------------------------
+# A click picks the object under the pointer (none: the selection empties);
+# a drag draws a box: left to right it takes what lies wholly inside, right
+# to left also what it touches. The selection is the drawing's (the select,
+# ltype and lweight commands and the Linetype and Weight menus use it);
+# Delete erases it, Escape drops it.
+
+
+# the selection, as indexes into the entities
+tula_sel(r): [
+    set(_tse_doc): tula_doc?
+    btget(r): _tse_doc "selection"
+]
+
+tula_sel_set(r): indexes [
+    set(r): 0
+    set(_tss_doc): tula_doc?
+    vec(_tss_v): ""
+    list_concat(_tss_v): _tss_v indexes
+    btput(_): _tss_doc "selection" _tss_v
+    len(_tss_n): _tss_v
+    if(_): {_tss_n > 0} [
+        str_from_int(_tss_ns): _tss_n
+        concat(_tss_m): _tss_ns " object(s) selected: DELETE erases, LINETYPE and WEIGHT change them, ESC lets go"
+        tula_set_status(_): _tss_m
+    ]
+]
+
+# the object nearest canvas point x, y within a few pixels: its index, or -1
+tula_sel_pick(r): x y [
+    set(r): -1
+    set(_tsp_v): tula_view?
+    at(_tsp_ox): _tsp_v 0
+    at(_tsp_oy): _tsp_v 1
+    at(_tsp_s): _tsp_v 2
+    set(_tsp_wx): {(x - _tsp_ox) / _tsp_s}
+    set(_tsp_wy): {(_tsp_oy - y) / _tsp_s}
+    set(_tsp_best): {TULA_PICK_PIXELS / _tsp_s}
+    tl_gui_doc(_tsp_doc):
+    set(_tsp_es): tula_entities?
+    len(_tsp_n): _tsp_es
+    set(_tsp_i): 0
+    while(_): {_tsp_i < _tsp_n} [
+        at(_tsp_e): _tsp_es _tsp_i
+        tl_editable(_tsp_ok): _tsp_doc _tsp_e
+        if(_): _tsp_ok [
+            tl_distance_to(_tsp_d): _tsp_doc _tsp_e _tsp_wx _tsp_wy
+            if(_): {_tsp_d <= _tsp_best} [
+                set(_tsp_best): _tsp_d
+                set(r): _tsp_i
+            ]
+        ]
+        set(_tsp_i): {_tsp_i + 1}
+    ]
+]
+
+# the objects in the box between canvas points (x1, y1) and (x2, y2)
+tula_sel_box(r): x1 y1 x2 y2 [
+    vec(r): ""
+    set(_tsb_v): tula_view?
+    at(_tsb_ox): _tsb_v 0
+    at(_tsb_oy): _tsb_v 1
+    at(_tsb_s): _tsb_v 2
+    set(_tsb_ax): {(x1 - _tsb_ox) / _tsb_s}
+    set(_tsb_bx): {(x2 - _tsb_ox) / _tsb_s}
+    set(_tsb_ay): {(_tsb_oy - y1) / _tsb_s}
+    set(_tsb_by): {(_tsb_oy - y2) / _tsb_s}
+    set(_tsb_x0): _tsb_ax
+    set(_tsb_x1): _tsb_bx
+    if(_): {_tsb_bx < _tsb_ax} [
+        set(_tsb_x0): _tsb_bx
+        set(_tsb_x1): _tsb_ax
+    ]
+    set(_tsb_y0): _tsb_ay
+    set(_tsb_y1): _tsb_by
+    if(_): {_tsb_by < _tsb_ay} [
+        set(_tsb_y0): _tsb_by
+        set(_tsb_y1): _tsb_ay
+    ]
+    # right to left: what it touches too
+    set(_tsb_cross): {x2 < x1}
+    tl_gui_doc(_tsb_doc):
+    set(_tsb_es): tula_entities?
+    len(_tsb_n): _tsb_es
+    set(_tsb_i): 0
+    while(_): {_tsb_i < _tsb_n} [
+        at(_tsb_e): _tsb_es _tsb_i
+        tl_editable(_tsb_ok): _tsb_doc _tsb_e
+        if(_): _tsb_ok [
+            set(_tsb_in): false
+            vec(_tsb_one): ""
+            push(_): _tsb_one _tsb_e
+            tula_bounds(_tsb_b): _tsb_one
+            len(_tsb_nb): _tsb_b
+            if(_): {_tsb_nb = 4} [
+                at(_tsb_e0): _tsb_b 0
+                at(_tsb_e1): _tsb_b 1
+                at(_tsb_e2): _tsb_b 2
+                at(_tsb_e3): _tsb_b 3
+                set(_tsb_in): {_tsb_e0 >= _tsb_x0 && _tsb_e2 <= _tsb_x1 && _tsb_e1 >= _tsb_y0 && _tsb_e3 <= _tsb_y1}
+            ]
+            if(_): {_tsb_in = false && _tsb_cross} [
+                tl_crosses_box(_tsb_in): _tsb_doc _tsb_e _tsb_x0 _tsb_y0 _tsb_x1 _tsb_y1
+            ]
+            if(_): _tsb_in [ push(_): r _tsb_i ]
+        ]
+        set(_tsb_i): {_tsb_i + 1}
+    ]
+]
+
+# the button let go at canvas x, y: a pick or a box
+tula_sel_finish(r): x y [
+    set(r): 0
+    set(_tsf_on): tula_sel_on?
+    if(_): {_tsf_on = false} [ return(r): r ]
+    set(tula_sel_on): false!
+    set(_tsf_from): tula_sel_from?
+    at(_tsf_x1): _tsf_from 0
+    at(_tsf_y1): _tsf_from 1
+    set(_tsf_dx): {x - _tsf_x1}
+    set(_tsf_dy): {y - _tsf_y1}
+    vec(_tsf_sel): ""
+    if(_): {_tsf_dx * _tsf_dx + _tsf_dy * _tsf_dy < 16} [
+        tula_sel_pick(_tsf_i): _tsf_x1 _tsf_y1
+        if(_): {_tsf_i >= 0} [ push(_): _tsf_sel _tsf_i ]
+    ]
+    else(_): [ tula_sel_box(_tsf_sel): _tsf_x1 _tsf_y1 x y ]
+    tula_sel_set(_): _tsf_sel
+    len(_tsf_n): _tsf_sel
+    if(_): {_tsf_n = 0} [ tula_set_status(_): "Nothing selected" ]
+    tula_redraw(_):
+]
+
+# the selected objects drawn again, in the selection's colour
+tula_sel_draw(r): canvas [
+    set(r): 0
+    tula_sel(_tsd_sel):
+    len(_tsd_n): _tsd_sel
+    if(_): {_tsd_n = 0} [ return(r): r ]
+    set(_tsd_es): tula_entities?
+    len(_tsd_ne): _tsd_es
+    set(_tsd_doc): tula_doc?
+    set(_tsd_pen): tula_pen?
+    if(_): {_tsd_pen = true} [ canvaspen(_): canvas 3 ]
+    set(_tsd_i): 0
+    while(_): {_tsd_i < _tsd_n} [
+        at(_tsd_k): _tsd_sel _tsd_i
+        if(_): {_tsd_k >= 0 && _tsd_k < _tsd_ne} [
+            at(_tsd_e): _tsd_es _tsd_k
+            tl_explode_for_draw(_tsd_parts): _tsd_doc _tsd_e
+            len(_tsd_np): _tsd_parts
+            set(_tsd_j): 0
+            while(_): {_tsd_j < _tsd_np} [
+                at(_tsd_p): _tsd_parts _tsd_j
+                tula_draw_entity(_): canvas _tsd_p TULA_SELECT_INK TULA_SELECT_INK
+                set(_tsd_j): {_tsd_j + 1}
+            ]
+        ]
+        set(_tsd_i): {_tsd_i + 1}
+    ]
+    if(_): {_tsd_pen = true} [ canvaspen(_): canvas 0 ]
+]
+
+# Delete: the selected objects go (an undo step first)
+tula_sel_erase(r): [
+    set(r): 0
+    tula_sel(_tsx_sel):
+    len(_tsx_n): _tsx_sel
+    if(_): {_tsx_n = 0} [
+        tula_set_status(_): "Nothing selected to erase"
+        return(_): r
+    ]
+    tl_gui_doc(_tsx_doc):
+    tl_checkpoint(_): _tsx_doc
+    set(_tsx_es): tula_entities?
+    len(_tsx_ne): _tsx_es
+    btree(_tsx_gone):
+    set(_tsx_i): 0
+    while(_): {_tsx_i < _tsx_n} [
+        at(_tsx_k): _tsx_sel _tsx_i
+        btput(_): _tsx_gone _tsx_k true
+        set(_tsx_i): {_tsx_i + 1}
+    ]
+    vec(_tsx_keep): ""
+    set(_tsx_i): 0
+    set(_tsx_count): 0
+    while(_): {_tsx_i < _tsx_ne} [
+        at(_tsx_e): _tsx_es _tsx_i
+        btget(_tsx_g): _tsx_gone _tsx_i false
+        if(_): _tsx_g [ set(_tsx_count): {_tsx_count + 1} ]
+        else(_): [ push(_): _tsx_keep _tsx_e ]
+        set(_tsx_i): {_tsx_i + 1}
+    ]
+    set(tula_entities): _tsx_keep!
+    btput(_): _tsx_doc "entities" _tsx_keep
+    vec(_tsx_none): ""
+    btput(_): _tsx_doc "selection" _tsx_none
+    tl_gui_store(_): _tsx_doc
+    tula_redraw(_):
+    str_from_int(_tsx_cs): _tsx_count
+    concat(_tsx_m): "Erased " _tsx_cs " object(s)"
+    tula_set_status(_): _tsx_m
+]
+
+# --- scrollbars: the drawing's extent with what is in view -------------------
+
+tula_canvas_wh(r): [
+    set(_tcw_c): tula_canvas?
+    getwidth(_tcw_w): _tcw_c
+    getheight(_tcw_h): _tcw_c
+    if(_): {_tcw_w = 0} [
+        set(_tcw_w): 1000
+        set(_tcw_h): 700
+    ]
+    vec(r): ""
+    push(_): r _tcw_w
+    push(_): r _tcw_h
+]
+
+# what is in view, in drawing units: [x0 y0 x1 y1]
+tula_view_box(r): [
+    tula_canvas_wh(_tvb_wh):
+    at(_tvb_w): _tvb_wh 0
+    at(_tvb_h): _tvb_wh 1
+    set(_tvb_v): tula_view?
+    at(_tvb_ox): _tvb_v 0
+    at(_tvb_oy): _tvb_v 1
+    at(_tvb_s): _tvb_v 2
+    vec(r): ""
+    push(_): r {(0 - _tvb_ox) / _tvb_s}
+    push(_): r {(_tvb_oy - _tvb_h) / _tvb_s}
+    push(_): r {(_tvb_w - _tvb_ox) / _tvb_s}
+    push(_): r {_tvb_oy / _tvb_s}
+]
+
+# the drawing's bounds joined with the view (frozen while a thumb moves)
+tula_extent(r): [
+    set(_tex_bar): tula_bar?
+    if(_): {_tex_bar != ""} [
+        set(r): tula_bar_ext?
+        return(r): r
+    ]
+    tula_view_box(r):
+    set(_tex_es): tula_entities?
+    tula_bounds(_tex_b): _tex_es
+    len(_tex_n): _tex_b
+    if(_): {_tex_n = 4} [
+        at(_tex_x0): _tex_b 0
+        at(_tex_y0): _tex_b 1
+        at(_tex_x1): _tex_b 2
+        at(_tex_y1): _tex_b 3
+        tula_bounds_add(_): r _tex_x0 _tex_y0
+        tula_bounds_add(_): r _tex_x1 _tex_y1
+    ]
+]
+
+# a bar: [x y length first visible total], horizontal along the bottom and
+# vertical (top of the drawing first) on the right
+tula_hbar(r): [
+    tula_canvas_wh(_thb_wh):
+    at(_thb_w): _thb_wh 0
+    at(_thb_h): _thb_wh 1
+    tula_view_box(_thb_v):
+    tula_extent(_thb_e):
+    at(_thb_vx0): _thb_v 0
+    at(_thb_vx1): _thb_v 2
+    at(_thb_ex0): _thb_e 0
+    at(_thb_ex1): _thb_e 2
+    vec(r): ""
+    push(_): r 0
+    push(_): r {_thb_h - PSB_THICK}
+    push(_): r {_thb_w - PSB_THICK}
+    push(_): r {_thb_vx0 - _thb_ex0}
+    push(_): r {_thb_vx1 - _thb_vx0}
+    push(_): r {_thb_ex1 - _thb_ex0}
+]
+
+tula_vbar(r): [
+    tula_canvas_wh(_tvr_wh):
+    at(_tvr_w): _tvr_wh 0
+    at(_tvr_h): _tvr_wh 1
+    tula_view_box(_tvr_v):
+    tula_extent(_tvr_e):
+    at(_tvr_vy0): _tvr_v 1
+    at(_tvr_vy1): _tvr_v 3
+    at(_tvr_ey0): _tvr_e 1
+    at(_tvr_ey1): _tvr_e 3
+    vec(r): ""
+    push(_): r {_tvr_w - PSB_THICK}
+    push(_): r 0
+    push(_): r {_tvr_h - PSB_THICK}
+    push(_): r {_tvr_ey1 - _tvr_vy1}
+    push(_): r {_tvr_vy1 - _tvr_vy0}
+    push(_): r {_tvr_ey1 - _tvr_ey0}
+]
+
+tula_bar_draw_one(r): canvas b vertical [
+    at(_tbo_x): b 0
+    at(_tbo_y): b 1
+    at(_tbo_l): b 2
+    at(_tbo_f): b 3
+    at(_tbo_v): b 4
+    at(_tbo_t): b 5
+    psb_draw(r): canvas _tbo_x _tbo_y _tbo_l vertical _tbo_f _tbo_v _tbo_t
+]
+
+tula_bars_draw(r): canvas [
+    set(r): 0
+    tula_hbar(_tbd_h):
+    tula_bar_draw_one(_): canvas _tbd_h false
+    tula_vbar(_tbd_v):
+    tula_bar_draw_one(_): canvas _tbd_v true
+    tula_canvas_wh(_tbd_wh):
+    at(_tbd_w): _tbd_wh 0
+    at(_tbd_hh): _tbd_wh 1
+    canvasfill(_): canvas {_tbd_w - PSB_THICK} {_tbd_hh - PSB_THICK} PSB_THICK PSB_THICK PSB_TRACK
+]
+
+tula_bar_hit(r): b vertical px py [
+    at(_tbh_x): b 0
+    at(_tbh_y): b 1
+    at(_tbh_l): b 2
+    at(_tbh_f): b 3
+    at(_tbh_v): b 4
+    at(_tbh_t): b 5
+    psb_hit(r): _tbh_x _tbh_y _tbh_l vertical _tbh_f _tbh_v _tbh_t px py
+]
+
+# a press on a bar: true, having paged the view or taken the thumb
+tula_bar_press(r): px py [
+    set(r): false
+    tula_hbar(_tbp_h):
+    tula_bar_hit(_tbp_wh): _tbp_h false px py
+    tula_vbar(_tbp_v):
+    tula_bar_hit(_tbp_wv): _tbp_v true px py
+    tula_canvas_wh(_tbp_wh2):
+    at(_tbp_w): _tbp_wh2 0
+    at(_tbp_hh): _tbp_wh2 1
+    set(_tbp_view): tula_view?
+    if(_): {_tbp_wh != null} [
+        set(r): true
+        if(_): {_tbp_wh = 0} [ tula_bar_take(_): _tbp_h false px "h" ]
+        else(_): [
+            # a page: nine tenths of the view
+            at(_tbp_ox): _tbp_view 0
+            set(_tbp_view): 0 {_tbp_ox - _tbp_wh * _tbp_w * 0.9}
+        ]
+    ]
+    elif(_): {_tbp_wv != null} [
+        set(r): true
+        if(_): {_tbp_wv = 0} [ tula_bar_take(_): _tbp_v true py "v" ]
+        else(_): [
+            at(_tbp_oy): _tbp_view 1
+            set(_tbp_view): 1 {_tbp_oy - _tbp_wv * _tbp_hh * 0.9}
+        ]
+    ]
+    else(_): [
+        set(r): {px >= _tbp_w - PSB_THICK && py >= _tbp_hh - PSB_THICK}
+    ]
+    if(_): r [ tula_redraw(_): ]
+]
+
+tula_bar_take(r): b vertical along which [
+    set(r): 0
+    at(_tbt_x): b 0
+    at(_tbt_y): b 1
+    at(_tbt_l): b 2
+    at(_tbt_f): b 3
+    at(_tbt_v): b 4
+    at(_tbt_t): b 5
+    psb_thumb(_tbt_th): _tbt_l _tbt_f _tbt_v _tbt_t
+    at(_tbt_start): _tbt_th 0
+    set(_tbt_o): _tbt_x
+    if(_): vertical [ set(_tbt_o): _tbt_y ]
+    tula_extent(_tbt_e):
+    set(tula_bar_ext): _tbt_e!
+    set(tula_bar_grab): {along - _tbt_o - _tbt_start}!
+    set(tula_bar): which!
+]
+
+# a thumb dragged to px, py; held: the button is still down
+tula_bar_drag(r): px py held [
+    set(r): false
+    set(_tbg_bar): tula_bar?
+    if(_): {_tbg_bar = ""} [ return(r): r ]
+    if(_): {held = false} [
+        set(tula_bar): ""!
+        return(r): r
+    ]
+    set(r): true
+    set(_tbg_e): tula_bar_ext?
+    set(_tbg_view): tula_view?
+    at(_tbg_s): _tbg_view 2
+    set(_tbg_grab): tula_bar_grab?
+    if(_): {_tbg_bar = "h"} [
+        tula_hbar(_tbg_b):
+        at(_tbg_l): _tbg_b 2
+        at(_tbg_v): _tbg_b 4
+        at(_tbg_t): _tbg_b 5
+        psb_first_at(_tbg_f): _tbg_l _tbg_v _tbg_t {px - _tbg_grab}
+        at(_tbg_ex0): _tbg_e 0
+        set(_tbg_view): 0 {0 - (_tbg_ex0 + _tbg_f) * _tbg_s}
+    ]
+    else(_): [
+        tula_vbar(_tbg_b):
+        at(_tbg_l): _tbg_b 2
+        at(_tbg_v): _tbg_b 4
+        at(_tbg_t): _tbg_b 5
+        psb_first_at(_tbg_f): _tbg_l _tbg_v _tbg_t {py - _tbg_grab}
+        at(_tbg_ey1): _tbg_e 3
+        set(_tbg_view): 1 {(_tbg_ey1 - _tbg_f) * _tbg_s}
+    ]
+    tula_redraw(_):
+]
+
+tula_bounds(r): entities [
+    vec(r): ""
+    len(_tb_n): entities
+    set(_tb_i): 0
+    while(_): {_tb_i < _tb_n} [
+        at(_tb_e): entities _tb_i
+        at(_tb_kind): _tb_e 0
+        if(_): {_tb_kind = "LINE"} [
+            at(_tb_a): _tb_e 1
+            at(_tb_b): _tb_e 2
+            at(_tb_c): _tb_e 3
+            at(_tb_d): _tb_e 4
+            tula_bounds_add(_): r _tb_a _tb_b
+            tula_bounds_add(_): r _tb_c _tb_d
+        ]
+        elif(_): {_tb_kind = "CIRCLE" || _tb_kind = "ARC"} [
+            at(_tb_a): _tb_e 1
+            at(_tb_b): _tb_e 2
+            at(_tb_c): _tb_e 3
+            tula_bounds_add(_): r {_tb_a - _tb_c} {_tb_b - _tb_c}
+            tula_bounds_add(_): r {_tb_a + _tb_c} {_tb_b + _tb_c}
+        ]
+        elif(_): {_tb_kind = "POLYLINE"} [
+            at(_tb_pts): _tb_e 2
+            len(_tb_np): _tb_pts
+            set(_tb_k): 0
+            while(_): {_tb_k + 1 < _tb_np} [
+                at(_tb_a): _tb_pts _tb_k
+                at(_tb_b): _tb_pts {_tb_k + 1}
+                tula_bounds_add(_): r _tb_a _tb_b
+                set(_tb_k): {_tb_k + 2}
+            ]
+        ]
+        elif(_): {_tb_kind = "POINT" || _tb_kind = "TEXT"} [
+            at(_tb_a): _tb_e 1
+            at(_tb_b): _tb_e 2
+            tula_bounds_add(_): r _tb_a _tb_b
+        ]
+        else(_): [
+            # more.su's kinds: by what they draw
+            set(_tb_doc): tula_doc?
+            tl_bbox(_tb_box): _tb_doc _tb_e
+            at(_tb_a): _tb_box 0
+            at(_tb_b): _tb_box 1
+            at(_tb_c): _tb_box 2
+            at(_tb_d): _tb_box 3
+            if(_): {_tb_a <= _tb_c} [
+                tula_bounds_add(_): r _tb_a _tb_b
+                tula_bounds_add(_): r _tb_c _tb_d
+            ]
+        ]
+        set(_tb_i): {_tb_i + 1}
+    ]
+]
+
+# Fits the drawing's extents into the canvas with a 5% margin.
+tula_fit_body(r): [
+    set(r): 0
+    set(_tfb_entities): tula_entities?
+    tula_bounds(_tfb_box): _tfb_entities
+    len(_tfb_has): _tfb_box
+    if(_): {_tfb_has = 0} [
+        tula_set_status(_): "Nothing to fit: the drawing is empty"
+        return(_): r
+    ]
+    at(_tfb_x0): _tfb_box 0
+    at(_tfb_y0): _tfb_box 1
+    at(_tfb_x1): _tfb_box 2
+    at(_tfb_y1): _tfb_box 3
+    tula_canvas_center(_tfb_c):
+    at(_tfb_cx): _tfb_c 0
+    at(_tfb_cy): _tfb_c 1
+    set(_tfb_w): {(_tfb_x1 - _tfb_x0) * 1.1}
+    set(_tfb_h): {(_tfb_y1 - _tfb_y0) * 1.1}
+    set(_tfb_s): TULA_MAX_SCALE
+    if(_): {_tfb_w > 0} [
+        set(_tfb_s): {_tfb_cx * 2 / _tfb_w}
+    ]
+    if(_): {_tfb_h > 0 && _tfb_cy * 2 / _tfb_h < _tfb_s} [
+        set(_tfb_s): {_tfb_cy * 2 / _tfb_h}
+    ]
+    if(_): {_tfb_s < TULA_MIN_SCALE} [
+        set(_tfb_s): TULA_MIN_SCALE
+    ]
+    if(_): {_tfb_s > TULA_MAX_SCALE} [
+        set(_tfb_s): TULA_MAX_SCALE
+    ]
+    set(_tfb_v): tula_view?
+    set(_tfb_v): 0 {_tfb_cx - (_tfb_x0 + _tfb_x1) / 2 * _tfb_s}
+    set(_tfb_v): 1 {_tfb_cy + (_tfb_y0 + _tfb_y1) / 2 * _tfb_s}
+    set(_tfb_v): 2 _tfb_s
+    tula_redraw(_):
+    tula_view_status(_):
+]
+
+tulafit(result): [
+    uilock(_):
+    tula_fit_view(_tf_fitted):
+    tula_fit_body(result):
+    uiunlock(_):
+]
+
+# --- toolbar and keys -------------------------------------------------------------
+tula_tb_select(result): widget [
+    tulatool(_): "select"
+]
+
+tula_tb_line(result): widget [
+    tulatool(_): "line"
+]
+
+tula_tb_circle(result): widget [
+    tulatool(_): "circle"
+]
+
+tula_tb_arc(result): widget [
+    tulatool(_): "arc"
+]
+
+tula_tb_spline(result): widget [
+    tulatool(_): "spline"
+]
+
+tula_tb_diameter_dimension(result): widget [
+    tulatool(result): "diameter dimension"
+]
+
+tula_tb_linear_dimension(result): widget [
+    tulatool(result): "linear dimension"
+]
+
+tula_tb_text(result): widget [
+    tulatool(result): "text"
+]
+
+tula_snap_set(r): mode button [
+    set(r): 0
+    uilock(_):
+    if(_): {mode = "entity"} [
+        set(enabled): tula_snap_entity?
+        set(tula_snap_entity): {enabled != true}!
+    ]
+    elif(_): {mode = "grid"} [
+        set(enabled): tula_snap_grid?
+        set(tula_snap_grid): {enabled != true}!
+    ]
+    elif(_): {mode = "end"} [
+        set(enabled): tula_snap_end?
+        set(tula_snap_end): {enabled != true}!
+    ]
+    else(_): [
+        set(enabled): tula_snap_cross?
+        set(tula_snap_cross): {enabled != true}!
+    ]
+    if(_): {mode = "entity"} [ set(enabled): tula_snap_entity? ]
+    elif(_): {mode = "grid"} [ set(enabled): tula_snap_grid? ]
+    elif(_): {mode = "end"} [ set(enabled): tula_snap_end? ]
+    else(_): [ set(enabled): tula_snap_cross? ]
+    setchecked(_): button enabled
+    concat(message): "Snap " mode " "
+    if(_): enabled [ concat(message): message "on" ]
+    else(_): [ concat(message): message "off" ]
+    tula_set_status(_): message
+    set(tula_mdirty): true!
+    uiunlock(_):
+]
+
+tula_tb_snap_entity(result): widget [
+    tula_snap_set(_): "entity" widget
+]
+
+tula_tb_snap_grid(result): widget [
+    tula_snap_set(_): "grid" widget
+]
+
+tula_tb_snap_end(result): widget [
+    tula_snap_set(_): "end" widget
+]
+
+tula_tb_snap_cross(result): widget [
+    tula_snap_set(_): "cross" widget
+]
+
+tula_tb_load(result): widget [
+    tulaload(_):
+]
+
+tula_tb_save(result): widget [
+    tulasave(_):
+]
+
+$define TULA_FILTERS "DXF drawings (*.dxf)|*.dxf|All files|*"
+
+# the Open, Save and Save As buttons: Petersburg's file dialog (it blocks
+# until it is answered), then the drawing is read from or written to the
+# file it names, which the filename box keeps
+tula_pick(r): mode title [
+    set(box): tula_path?
+    gettext(start): box
+    getenv(os): "OS"
+    set(poll): ""
+    if(_): {os = "Moscow"} [ set(poll): "petersburg_poll_events" ]
+    pfd_open(r): mode title start TULA_FILTERS poll
+]
+
+tula_tb_open(result): widget [
+    uilock(_):
+    tula_pick(p): "open" "Open a drawing"
+    uiunlock(_):
+    if(_): {p != ""} [
+        set(box): tula_path?
+        settext(_): box p
+        tulaload(_):
+    ]
+]
+
+tula_tb_save_file(result): widget [
+    set(box): tula_path?
+    gettext(name): box
+    str_trim(name): name
+    if(_): {name = ""} [ tula_tb_save_as(result): widget ]
+    else(_): [ tulasave(result): ]
+]
+
+tula_quit(r): window [
+    set(r): 0
+    set(busy): tula_quitting?
+    if(_): {busy = true} [ return(r): r ]
+    set(tula_quitting): true!
+    uilock(_):
+    tula_drawing_text(current):
+    set(saved): tula_saved_drawing?
+    uiunlock(_):
+    set(choice): "quit"
+    if(_): {current != saved} [ savechanges(choice): ]
+    if(_): {choice = "save"} [
+        tula_tb_save_file(written): window
+        if(_): {written = 0} [ set(choice): "quit" ]
+    ]
+    if(_): {choice = "quit"} [ destroy(_): window ]
+    set(tula_quitting): false!
+]
+
+# --- the File menu: New, Open..., Save, Save As..., the last 5 drawings,
+# Exit. Loads and saves put the drawing first in ~/.tula-recent.
+
+tula_menu_refresh(r): [
+    set(r): 0
+    set(m): tula_filemenu?
+    typeof(mt): m
+    if(_): {mt != "integer"} [ return(_): r ]
+    if(_): {m = 0} [ return(_): r ]
+    recentfiles(list): "tula"
+    filemenuitems(items): list
+    setitems(_): m items
+]
+
+tula_file_new(r): [
+    set(r): 0
+    uilock(_):
+    tl_doc_new(_tfn_doc):
+    set(tula_doc): _tfn_doc!
+    vec(_tfn_none): ""
+    set(tula_entities): _tfn_none!
+    vec(_tfn_anchor): ""
+    set(tula_anchor): _tfn_anchor!
+    set(box): tula_path?
+    settext(_): box ""
+    tula_mark_saved(_):
+    tula_fit_body(_):
+    tula_set_status(_): "New drawing"
+    uiunlock(_):
+]
+
+# the Linetype and Weight menus: on the selected objects, or, with none
+# selected, for the objects drawn next
+$define TULA_LT_ITEMS "Continuous|Dashed|Dash dot|Center|Hidden|Dot|-|By layer"
+$define TULA_LT_NAMES "CONTINUOUS DASHED DASHDOT CENTER HIDDEN DOT - BYLAYER"
+$define TULA_LW_ITEMS "Default|0.25 mm|0.35 mm|0.5 mm|0.7 mm|1.0 mm|1.4 mm|2.0 mm"
+$define TULA_LW_VALUES "default 25 35 50 70 100 140 200"
+
+tula_style_pick(r): kind value [
+    set(r): 0
+    uilock(_):
+    tl_gui_doc(_tsp_doc):
+    tl_set_style(_tsp_answer): _tsp_doc kind value
+    tl_gui_store(_): _tsp_doc
+    tula_redraw(_):
+    tula_set_status(_): _tsp_answer
+    uiunlock(_):
+]
+
+tula_lt_select(result): menu index [
+    str_split(_tls_names): TULA_LT_NAMES " "
+    at(_tls_v): _tls_names index
+    if(_): {_tls_v != "-"} [ tula_style_pick(_): "ltype" _tls_v ]
+    set(result): 0
+]
+
+tula_lw_select(result): menu index [
+    str_split(_tlw_values): TULA_LW_VALUES " "
+    at(_tlw_v): _tlw_values index
+    tula_style_pick(_): "lweight" _tlw_v
+    set(result): 0
+]
+
+tula_file_select(result): menu index [
+    set(result): 0
+    recentfiles(list): "tula"
+    filemenuaction(pick): index list
+    at(action): pick 0
+    at(path): pick 1
+    if(_): {action = "new"} [ tula_file_new(_): ]
+    elif(_): {action = "open"} [ tula_tb_open(_): menu ]
+    elif(_): {action = "save"} [ tula_tb_save_file(_): menu ]
+    elif(_): {action = "saveas"} [ tula_tb_save_as(_): menu ]
+    elif(_): {action = "print"} [ tula_print_preview(_): menu ]
+    elif(_): {action = "recent"} [
+        set(box): tula_path?
+        settext(_): box path
+        tulaload(_):
+    ]
+    elif(_): {action = "exit"} [
+        set(w): tula_window?
+        tula_quit(_): w
+        return(_): result
+    ]
+    tula_menu_refresh(_):
+]
+
+tula_tb_save_as(result): widget [
+    set(result): 1
+    uilock(_):
+    tula_pick(p): "save" "Save the drawing as"
+    uiunlock(_):
+    if(_): {p != ""} [
+        set(box): tula_path?
+        settext(_): box p
+        tulasave(result):
+    ]
+]
+
+tula_tb_zoom_in(result): widget [
+    tulazoom(_): 1.25
+]
+
+tula_tb_zoom_out(result): widget [
+    tulazoom(_): 0.8
+]
+
+tula_tb_fit(result): widget [
+    tulafit(_):
+]
+
+# Pan buttons move the view so more of the drawing shows on that side.
+tula_tb_pan_left(result): widget [
+    tulapan(_): TULA_PAN_STEP 0
+]
+
+tula_tb_pan_right(result): widget [
+    tulapan(_): {0 - TULA_PAN_STEP} 0
+]
+
+tula_tb_pan_up(result): widget [
+    tulapan(_): 0 TULA_PAN_STEP
+]
+
+tula_tb_pan_down(result): widget [
+    tulapan(_): 0 {0 - TULA_PAN_STEP}
+]
+
+tula_tb_icon(r): widget name [
+    concat(path): "src/tula/icons/" name
+    getenv(root): "USSR_HOME"
+    if(_): {root != null && root != ""} [
+        concat(candidate): root "/" path
+        file_exists(found): candidate
+        if(_): found [ set(path): candidate ]
+    ]
+    buttonicon(r): widget path
+]
+
+tula_print_preview(r): button [
+    uilock(_):
+    printpreview(r): "Tula.pdf" true
+    uiunlock(_):
+]
+
+pp_layout(r): box [
+    set(doc): tula_doc?
+    btget(entities): doc "entities"
+    len(n): entities
+    set(x0): null
+    set(y0): null
+    set(x1): null
+    set(y1): null
+    set(i): 0
+    while(_): {i < n} [
+        at(e): entities i
+        tl_visible(visible): doc e
+        if(_): visible [
+            tl_bbox(bounds): doc e
+            at(ax): bounds 0
+            at(ay): bounds 1
+            at(bx): bounds 2
+            at(by): bounds 3
+            if(_): {ax <= bx && ay <= by} [
+                if(_): {x0 = null || ax < x0} [ set(x0): ax ]
+                if(_): {y0 = null || ay < y0} [ set(y0): ay ]
+                if(_): {x1 = null || bx > x1} [ set(x1): bx ]
+                if(_): {y1 = null || by > y1} [ set(y1): by ]
+            ]
+        ]
+        set(i): {i + 1}
+    ]
+    vec(bounds): ""
+    push(_): bounds x0
+    push(_): bounds y0
+    push(_): bounds x1
+    push(_): bounds y1
+    vec(r): ""
+    push(_): r bounds
+]
+
+pp_render(r): canvas box bounds [
+    set(r): 0
+    at(x0): bounds 0
+    if(_): {x0 = null} [ return(r): r ]
+    at(y0): bounds 1
+    at(x1): bounds 2
+    at(y1): bounds 3
+    pp_content(content): box
+    at(x): content 0
+    at(y): content 1
+    at(w): content 2
+    at(h): content 3
+    set(dx): {x1 - x0}
+    set(dy): {y1 - y0}
+    set(scale): 1
+    if(_): {dx > 0} [ set(scale): {w / dx} ]
+    if(_): {dy > 0 && (dx = 0 || h / dy < scale)} [ set(scale): {h / dy} ]
+    set(old_view): tula_view?
+    vec(view): ""
+    push(_): view {x + w / 2 - (x0 + x1) * scale / 2}
+    push(_): view {y + h / 2 + (y0 + y1) * scale / 2}
+    push(_): view scale
+    set(tula_view): view!
+    set(doc): tula_doc?
+    btget(theme): doc "theme" "light"
+    btput(_): doc "theme" "light"
+    btget(entities): doc "entities"
+    len(n): entities
+    set(i): 0
+    while(_): {i < n} [
+        at(entity): entities i
+        tl_draw(_): canvas entity
+        set(i): {i + 1}
+    ]
+    btput(_): doc "theme" theme
+    set(tula_view): old_view!
+]
+
+tula_tb_add(r): bar glyph label callback [
+    button(r): bar glyph
+    if(_): {label != ""} [ buttonhint(_): r label ]
+    if(_): {callback != ""} [
+        if(_): {callback = "tula_tb_open"} [ buttonicon(_): r "folder" ]
+        if(_): {callback = "tula_tb_save_file"} [ buttonicon(_): r "disk" ]
+        if(_): {callback = "tula_tb_select"} [ buttonicon(_): r "pointer" ]
+        if(_): {label = "Line"} [ tula_tb_icon(_): r "line.ppm" ]
+        if(_): {label = "Circle"} [ tula_tb_icon(_): r "circle.ppm" ]
+        if(_): {label = "Circle Segment"} [ tula_tb_icon(_): r "arc.ppm" ]
+        if(_): {label = "Spline"} [ tula_tb_icon(_): r "spline.ppm" ]
+        if(_): {label = "Text"} [ tula_tb_icon(_): r "text.ppm" ]
+        if(_): {label = "Linear Dimension"} [ tula_tb_icon(_): r "dimension-linear.ppm" ]
+        if(_): {label = "Diameter Dimension"} [ tula_tb_icon(_): r "dimension-diameter.ppm" ]
+        if(_): {label = "Snap entity"} [ tula_tb_icon(_): r "snap-entity.ppm" ]
+        if(_): {label = "Snap grid"} [ tula_tb_icon(_): r "snap-grid.ppm" ]
+        if(_): {label = "Snap endpoints"} [ tula_tb_icon(_): r "snap-endpoints.ppm" ]
+        if(_): {label = "Snap cross"} [ tula_tb_icon(_): r "snap-cross.ppm" ]
+        if(_): {label = "Left"} [ tula_tb_icon(_): r "pan-left.ppm" ]
+        if(_): {label = "Right"} [ tula_tb_icon(_): r "pan-right.ppm" ]
+        if(_): {label = "Up"} [ tula_tb_icon(_): r "pan-up.ppm" ]
+        if(_): {label = "Down"} [ tula_tb_icon(_): r "pan-down.ppm" ]
+        on(_): r "click" callback
+        set(_tba_buttons): tula_buttons?
+        set(_tba_names): tula_button_names?
+        push(_): _tba_buttons r
+        push(_): _tba_names label
+    ]
+]
+
+# Creates the toolbar; call after tulainitialize. Labels use the characters
+# Petersburg's bitmap font can draw.
+tulatoolbar(toolbar): window [
+    toolbar(_ttb_menu_bar): window
+    setmovable(_): _ttb_menu_bar false
+    recentfiles(_ttb_recent): "tula"
+    filemenuitems(_ttb_items): _ttb_recent
+    toolmenu(_ttb_menu): _ttb_menu_bar "File" _ttb_items
+    on(_): _ttb_menu "select" "tula_file_select"
+    set(tula_filemenu): _ttb_menu!
+    toolmenu(_ttb_lt): _ttb_menu_bar "Linetype" TULA_LT_ITEMS
+    on(_): _ttb_lt "select" "tula_lt_select"
+    set(tula_ltmenu): _ttb_lt!
+    toolmenu(_ttb_lw): _ttb_menu_bar "Weight" TULA_LW_ITEMS
+    on(_): _ttb_lw "select" "tula_lw_select"
+    set(tula_lwmenu): _ttb_lw!
+    toolmenu(_ttb_tools): _ttb_menu_bar "Tools" "[x] File toolbar|[x] Drawing toolbar|[x] Snap toolbar"
+    on(_): _ttb_tools "select" "tula_tools_select"
+    set(tula_tools_menu): _ttb_tools!
+    toolbar(_ttb_file_toolbar): window
+    set(tula_file_toolbar): _ttb_file_toolbar!
+    set(tula_file_toolbar_visible): true!
+    tula_tb_add(_): _ttb_file_toolbar "O" "Open" "tula_tb_open"
+    tula_tb_add(_): _ttb_file_toolbar "S" "Save" "tula_tb_save_file"
+    tula_tb_add(_): _ttb_file_toolbar "A" "Save As" "tula_tb_save_as"
+    tula_tb_add(print_button): _ttb_file_toolbar "P" "Print preview" "tula_print_preview"
+    buttonicon(_): print_button "printer"
+    toolbar(_ttb_toolbar): window
+    set(tula_toolbar): _ttb_toolbar!
+    set(tula_toolbar_visible): true!
+    tula_tb_add(_): _ttb_toolbar "P" "Select" "tula_tb_select"
+    tula_tb_add(_): _ttb_toolbar "L" "Line" "tula_tb_line"
+    tula_tb_add(_): _ttb_toolbar "C" "Circle" "tula_tb_circle"
+    tula_tb_add(_): _ttb_toolbar "A" "Circle Segment" "tula_tb_arc"
+    tula_tb_add(_): _ttb_toolbar "S" "Spline" "tula_tb_spline"
+    tula_tb_add(_): _ttb_toolbar "T" "Text" "tula_tb_text"
+    tula_tb_add(_): _ttb_toolbar "D" "Linear Dimension" "tula_tb_linear_dimension"
+    tula_tb_add(_): _ttb_toolbar "O" "Diameter Dimension" "tula_tb_diameter_dimension"
+    tula_tb_add(_): _ttb_toolbar "|" "" ""
+    tula_tb_add(_): _ttb_toolbar "+" "Zoom +" "tula_tb_zoom_in"
+    tula_tb_add(_): _ttb_toolbar "-" "Zoom -" "tula_tb_zoom_out"
+    tula_tb_add(_): _ttb_toolbar "F" "Fit" "tula_tb_fit"
+    tula_tb_add(_): _ttb_toolbar "|" "" ""
+    tula_tb_add(_): _ttb_toolbar "<" "Left" "tula_tb_pan_left"
+    tula_tb_add(_): _ttb_toolbar ">" "Right" "tula_tb_pan_right"
+    tula_tb_add(_): _ttb_toolbar "^" "Up" "tula_tb_pan_up"
+    tula_tb_add(_): _ttb_toolbar "v" "Down" "tula_tb_pan_down"
+    toolbar(_ttb_snap_toolbar): window
+    set(tula_snap_toolbar): _ttb_snap_toolbar!
+    set(tula_snap_toolbar_visible): true!
+    tula_tb_add(_): _ttb_snap_toolbar "E" "Snap entity" "tula_tb_snap_entity"
+    tula_tb_add(_): _ttb_snap_toolbar "G" "Snap grid" "tula_tb_snap_grid"
+    tula_tb_add(_): _ttb_snap_toolbar "P" "Snap endpoints" "tula_tb_snap_end"
+    tula_tb_add(_): _ttb_snap_toolbar "X" "Snap cross" "tula_tb_snap_cross"
+    set(_ttb_buttons): tula_buttons?
+    set(_ttb_names): tula_button_names?
+    len(_ttb_count): _ttb_buttons
+    set(_ttb_i): {_ttb_count - 4}
+    while(_): {_ttb_i < _ttb_count} [
+        at(_ttb_button): _ttb_buttons _ttb_i
+        setchecked(_): _ttb_button false
+        set(_ttb_i): {_ttb_i + 1}
+    ]
+    set(_ttb_tool): tula_tool?
+    tula_mark_tool(_): _ttb_tool
+    set(toolbar): _ttb_toolbar
+]
+
+tula_tools_select(result): menu index [
+    set(result): 0
+    if(_): {index = 0} [
+        set(visible): tula_file_toolbar_visible?
+        set(tula_file_toolbar_visible): {visible != true}!
+        setvisible(_): tula_file_toolbar? {visible != true}
+    ]
+    elif(_): {index = 1} [
+        set(visible): tula_toolbar_visible?
+        set(tula_toolbar_visible): {visible != true}!
+        setvisible(_): tula_toolbar? {visible != true}
+    ]
+    elif(_): {index = 2} [
+        set(visible): tula_snap_toolbar_visible?
+        set(tula_snap_toolbar_visible): {visible != true}!
+        setvisible(_): tula_snap_toolbar? {visible != true}
+    ]
+    set(file_mark): "[ ] "
+    set(draw_mark): "[ ] "
+    set(snap_mark): "[ ] "
+    set(file_visible): tula_file_toolbar_visible?
+    set(draw_visible): tula_toolbar_visible?
+    set(snap_visible): tula_snap_toolbar_visible?
+    if(_): file_visible [ set(file_mark): "[x] " ]
+    if(_): draw_visible [ set(draw_mark): "[x] " ]
+    if(_): snap_visible [ set(snap_mark): "[x] " ]
+    concat(file_item): file_mark "File toolbar"
+    concat(draw_item): draw_mark "Drawing toolbar"
+    concat(snap_item): snap_mark "Snap toolbar"
+    concat(items): file_item "|" draw_item "|" snap_item
+    setitems(_): tula_tools_menu? items
+]
+
+# GLFW key codes: arrows 262 right, 263 left, 264 down, 265 up; "=" 61,
+# "-" 45, keypad + 334, keypad - 333, "F" 70.
+tulakey(result): window key [
+    set(result): 0
+    if(_): {key = 261} [
+        uilock(_):
+        tula_sel_erase(_):
+        uiunlock(_):
+        return(_): result
+    ]
+    if(_): {key = 256} [
+        # Escape drops the first point of a line or circle, and the
+        # selection
+        uilock(_):
+        vec(_tk_none): ""
+        set(tula_anchor): _tk_none!
+        set(active_tool): tula_tool?
+        if(_): {active_tool = "text"} [
+            set(tula_label_text): ""!
+            set(tula_tool): "select"!
+            tula_mark_tool(_): "select"
+        ]
+        set(tula_sel_on): false!
+        tula_sel_set(_): _tk_none
+        tula_set_status(_): "Cancelled"
+        tula_redraw(_):
+        uiunlock(_):
+        return(_): result
+    ]
+    if(_): {key = 263} [
+        tulapan(_): TULA_PAN_STEP 0
+    ]
+    elif(_): {key = 262} [
+        tulapan(_): {0 - TULA_PAN_STEP} 0
+    ]
+    elif(_): {key = 265} [
+        tulapan(_): 0 TULA_PAN_STEP
+    ]
+    elif(_): {key = 264} [
+        tulapan(_): 0 {0 - TULA_PAN_STEP}
+    ]
+    elif(_): {key = 61 || key = 334} [
+        tulazoom(_): 1.25
+    ]
+    elif(_): {key = 45 || key = 333} [
+        tulazoom(_): 0.8
+    ]
+    elif(_): {key = 70} [
+        tulafit(_):
+    ]
+]
+
+# --- DXF writer -----------------------------------------------------------------
+# Appends "code\nvalue\n" for one DXF group.
+tula_group(r): text code value [
+    concat(r): text code "\n" value "\n"
+]
+
+tula_group_number(r): text code value [
+    str_from_number(_tgn_v): value 10
+    concat(r): text code "\n" _tgn_v "\n"
+]
+
+tula_dxf_point(r): text x y suffix [
+    concat(_tdp_cx): "1" suffix
+    concat(_tdp_cy): "2" suffix
+    concat(_tdp_cz): "3" suffix
+    tula_group_number(r): text _tdp_cx x
+    tula_group_number(r): r _tdp_cy y
+    tula_group(r): r _tdp_cz "0"
+]
+
+tula_dxf_text(r): entities [
+    set(_tdx_t): "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n"
+    len(_tdx_n): entities
+    set(_tdx_i): 0
+    while(_): {_tdx_i < _tdx_n} [
+        at(_tdx_e): entities _tdx_i
+        at(_tdx_kind): _tdx_e 0
+        set(_tdx_name): _tdx_kind
+        if(_): {_tdx_kind = "POLYLINE"} [
+            set(_tdx_name): "LWPOLYLINE"
+        ]
+        tula_group(_tdx_t): _tdx_t "0" _tdx_name
+        tula_group(_tdx_t): _tdx_t "8" "0"
+        if(_): {_tdx_kind = "POLYLINE"} [
+            at(_tdx_closed): _tdx_e 1
+            at(_tdx_pts): _tdx_e 2
+            len(_tdx_np): _tdx_pts
+            str_trunc(_tdx_vertices): {(_tdx_np - _tdx_np % 2) / 2}
+            str_from_int(_tdx_count): _tdx_vertices
+            tula_group(_tdx_t): _tdx_t "90" _tdx_count
+            set(_tdx_flag): "0"
+            if(_): _tdx_closed [
+                set(_tdx_flag): "1"
+            ]
+            tula_group(_tdx_t): _tdx_t "70" _tdx_flag
+            set(_tdx_k): 0
+            while(_): {_tdx_k + 1 < _tdx_np} [
+                at(_tdx_a): _tdx_pts _tdx_k
+                at(_tdx_b): _tdx_pts {_tdx_k + 1}
+                tula_group_number(_tdx_t): _tdx_t "10" _tdx_a
+                tula_group_number(_tdx_t): _tdx_t "20" _tdx_b
+                set(_tdx_k): {_tdx_k + 2}
+            ]
+        ]
+        else(_): [
+            at(_tdx_a): _tdx_e 1
+            at(_tdx_b): _tdx_e 2
+            tula_dxf_point(_tdx_t): _tdx_t _tdx_a _tdx_b "0"
+            if(_): {_tdx_kind = "LINE"} [
+                at(_tdx_c): _tdx_e 3
+                at(_tdx_d): _tdx_e 4
+                tula_dxf_point(_tdx_t): _tdx_t _tdx_c _tdx_d "1"
+            ]
+            elif(_): {_tdx_kind = "CIRCLE" || _tdx_kind = "ARC"} [
+                at(_tdx_c): _tdx_e 3
+                tula_group_number(_tdx_t): _tdx_t "40" _tdx_c
+                if(_): {_tdx_kind = "ARC"} [
+                    at(_tdx_s): _tdx_e 4
+                    at(_tdx_f): _tdx_e 5
+                    tula_group_number(_tdx_t): _tdx_t "50" _tdx_s
+                    tula_group_number(_tdx_t): _tdx_t "51" _tdx_f
+                ]
+            ]
+            elif(_): {_tdx_kind = "TEXT"} [
+                at(_tdx_h): _tdx_e 3
+                at(_tdx_txt): _tdx_e 4
+                tula_group_number(_tdx_t): _tdx_t "40" _tdx_h
+                tula_group(_tdx_t): _tdx_t "1" _tdx_txt
+            ]
+        ]
+        set(_tdx_i): {_tdx_i + 1}
+    ]
+    concat(r): _tdx_t "0\nENDSEC\n0\nEOF\n"
+]
+
+tula_drawing_text(r): [
+    set(entities): tula_entities?
+    tl_gui_doc(doc):
+    tl_plain(plain): doc
+    if(_): plain [ tula_dxf_text(r): entities ]
+    else(_): [ tl_dxf(r): doc "2000" ]
+]
+
+tula_mark_saved(r): [
+    tula_drawing_text(text):
+    set(tula_saved_drawing): text!
+    set(r): 0
+]
+
+tula_save_body(r): [
+    set(r): 1
+    set(_tsv_box): tula_path?
+    gettext(_tsv_path): _tsv_box
+    if(_): {_tsv_path = ""} [
+        tula_set_status(_): "Enter a DXF filename before saving"
+        return(_): r
+    ]
+    set(_tsv_entities): tula_entities?
+    tula_drawing_text(_tsv_text):
+    open_file(_tsv_h): _tsv_path "wb"
+    if(_): {_tsv_h < 0} [
+        concat(_tsv_msg): "Cannot save DXF: " _tsv_path
+        tula_set_status(_): _tsv_msg
+        return(_): r
+    ]
+    write_file(_tsv_written): _tsv_h _tsv_text
+    close_file(_tsv_closed): _tsv_h
+    len(_tsv_length): _tsv_text
+    if(_): {_tsv_written != _tsv_length || _tsv_closed != 0} [
+        tula_set_status(_): "DXF write failed"
+        return(_): r
+    ]
+    len(_tsv_n): _tsv_entities
+    str_from_int(_tsv_ns): _tsv_n
+    concat(_tsv_msg): "Saved " _tsv_ns " object(s) to " _tsv_path
+    tula_set_status(_): _tsv_msg
+    set(tula_saved_drawing): _tsv_text!
+    set(r): 0
+]
+
+tulasave(result): [
+    uilock(_):
+    tula_save_body(result):
+    set(_tsr_box): tula_path?
+    gettext(_tsr_path): _tsr_box
+    if(_): {result = 0} [ tl_recent_add(_): _tsr_path ]
+    uiunlock(_):
+    tula_menu_refresh(_):
+]
+
+# --- DXF reader -----------------------------------------------------------------
+# ASCII DXF only: group code / value line pairs, LF or CRLF. Entities are read
+# from the ENTITIES section; BLOCKS (and so INSERT) are not expanded.
+
+# Set by tula_dxf_num when a number does not parse; tula_dxf_read reports it.
+global(_): tula_dxf_bad
+
+# First value for group `code` in the record, as a number; `fallback` if absent.
+tula_dxf_num(r): codes values code fallback [
+    len(_tdn_n): codes
+    set(_tdn_i): 0
+    set(r): fallback
+    while(_): {_tdn_i < _tdn_n} [
+        at(_tdn_c): codes _tdn_i
+        if(_): {_tdn_c = code} [
+            at(_tdn_v): values _tdn_i
+            str_to_number(r): _tdn_v
+            if(_): {r = null} [
+                set(r): fallback
+                set(tula_dxf_bad): true
+            ]
+            set(_tdn_i): _tdn_n
+        ]
+        set(_tdn_i): {_tdn_i + 1}
+    ]
+]
+
+tula_dxf_str(r): codes values code fallback [
+    len(_tds_n): codes
+    set(_tds_i): 0
+    set(r): fallback
+    while(_): {_tds_i < _tds_n} [
+        at(_tds_c): codes _tds_i
+        if(_): {_tds_c = code} [
+            at(r): values _tds_i
+            set(_tds_i): _tds_n
+        ]
+        set(_tds_i): {_tds_i + 1}
+    ]
+]
+
+# Polyline points from repeated 10/20 groups (LWPOLYLINE).
+tula_dxf_points(r): codes values [
+    vec(r): ""
+    len(_tdpt_n): codes
+    set(_tdpt_i): 0
+    set(_tdpt_x): null
+    while(_): {_tdpt_i < _tdpt_n} [
+        at(_tdpt_c): codes _tdpt_i
+        at(_tdpt_v): values _tdpt_i
+        if(_): {_tdpt_c = 10} [
+            str_to_number(_tdpt_x): _tdpt_v
+        ]
+        if(_): {_tdpt_c = 20 && _tdpt_x != null} [
+            str_to_number(_tdpt_y): _tdpt_v
+            if(_): {_tdpt_y != null} [
+                push(_): r _tdpt_x
+                push(_): r _tdpt_y
+            ]
+            set(_tdpt_x): null
+        ]
+        set(_tdpt_i): {_tdpt_i + 1}
+    ]
+]
+
+# ELLIPSE -> closed or open polyline with 64 segments per full turn.
+tula_dxf_ellipse(r): codes values [
+    tula_dxf_num(_tde_cx): codes values 10 0
+    tula_dxf_num(_tde_cy): codes values 20 0
+    tula_dxf_num(_tde_mx): codes values 11 1
+    tula_dxf_num(_tde_my): codes values 21 0
+    tula_dxf_num(_tde_ratio): codes values 40 1
+    tula_dxf_num(_tde_p0): codes values 41 0
+    tula_dxf_num(_tde_p1): codes values 42 {2 * M_PI}
+    sqrt(_tde_major): {_tde_mx * _tde_mx + _tde_my * _tde_my}
+    set(_tde_minor): {_tde_major * _tde_ratio}
+    atan2(_tde_rot): _tde_my _tde_mx
+    set(_tde_sweep): {_tde_p1 - _tde_p0}
+    while(_): {_tde_sweep <= 0} [
+        set(_tde_sweep): {_tde_sweep + 2 * M_PI}
+    ]
+    set(_tde_full): {_tde_sweep > 2 * M_PI - 0.000001}
+    tula_floor(_tde_steps): {64 * _tde_sweep / (2 * M_PI) + 0.999}
+    if(_): {_tde_steps < 4} [
+        set(_tde_steps): 4
+    ]
+    cos(_tde_cr): _tde_rot
+    sin(_tde_sr): _tde_rot
+    vec(_tde_pts): ""
+    set(_tde_k): 0
+    set(_tde_last): _tde_steps
+    if(_): _tde_full [
+        set(_tde_last): {_tde_steps - 1}
+    ]
+    while(_): {_tde_k <= _tde_last} [
+        set(_tde_t): {_tde_p0 + _tde_sweep * _tde_k / _tde_steps}
+        cos(_tde_ct): _tde_t
+        sin(_tde_st): _tde_t
+        set(_tde_ex): {_tde_major * _tde_ct}
+        set(_tde_ey): {_tde_minor * _tde_st}
+        push(_): _tde_pts {_tde_cx + _tde_ex * _tde_cr - _tde_ey * _tde_sr}
+        push(_): _tde_pts {_tde_cy + _tde_ex * _tde_sr + _tde_ey * _tde_cr}
+        set(_tde_k): {_tde_k + 1}
+    ]
+    vec(r): ""
+    push(_): r "POLYLINE"
+    push(_): r _tde_full
+    push(_): r _tde_pts
+]
+
+# Converts one finished DXF record to a Tula entity; null when unsupported.
+tula_dxf_entity(r): kind codes values [
+    set(r): null
+    vec(_tden_e): ""
+    if(_): {kind = "LINE"} [
+        tula_dxf_num(_tden_a): codes values 10 0
+        tula_dxf_num(_tden_b): codes values 20 0
+        tula_dxf_num(_tden_c): codes values 11 0
+        tula_dxf_num(_tden_d): codes values 21 0
+        push(_): _tden_e "LINE"
+        push(_): _tden_e _tden_a
+        push(_): _tden_e _tden_b
+        push(_): _tden_e _tden_c
+        push(_): _tden_e _tden_d
+        set(r): _tden_e
+    ]
+    elif(_): {kind = "CIRCLE" || kind = "ARC"} [
+        tula_dxf_num(_tden_a): codes values 10 0
+        tula_dxf_num(_tden_b): codes values 20 0
+        tula_dxf_num(_tden_c): codes values 40 0
+        push(_): _tden_e kind
+        push(_): _tden_e _tden_a
+        push(_): _tden_e _tden_b
+        push(_): _tden_e _tden_c
+        if(_): {kind = "ARC"} [
+            tula_dxf_num(_tden_s): codes values 50 0
+            tula_dxf_num(_tden_f): codes values 51 360
+            push(_): _tden_e _tden_s
+            push(_): _tden_e _tden_f
+        ]
+        set(r): _tden_e
+    ]
+    elif(_): {kind = "LWPOLYLINE"} [
+        tula_dxf_num(_tden_flags): codes values 70 0
+        tula_dxf_points(_tden_pts): codes values
+        push(_): _tden_e "POLYLINE"
+        push(_): _tden_e {_tden_flags % 2 = 1}
+        push(_): _tden_e _tden_pts
+        set(r): _tden_e
+    ]
+    elif(_): {kind = "POINT"} [
+        tula_dxf_num(_tden_a): codes values 10 0
+        tula_dxf_num(_tden_b): codes values 20 0
+        push(_): _tden_e "POINT"
+        push(_): _tden_e _tden_a
+        push(_): _tden_e _tden_b
+        set(r): _tden_e
+    ]
+    elif(_): {kind = "TEXT" || kind = "MTEXT"} [
+        tula_dxf_num(_tden_a): codes values 10 0
+        tula_dxf_num(_tden_b): codes values 20 0
+        tula_dxf_num(_tden_h): codes values 40 2.5
+        tula_dxf_str(_tden_txt): codes values 1 ""
+        push(_): _tden_e "TEXT"
+        push(_): _tden_e _tden_a
+        push(_): _tden_e _tden_b
+        push(_): _tden_e _tden_h
+        push(_): _tden_e _tden_txt
+        set(r): _tden_e
+    ]
+    elif(_): {kind = "ELLIPSE"} [
+        tula_dxf_ellipse(r): codes values
+    ]
+]
+
+# Reads path; returns [entities, unsupported names vector] or a string error.
+tula_dxf_read(r): path [
+    open_file(_tdr_h): path "rb"
+    if(_): {_tdr_h < 0} [
+        concat(r): "Cannot open DXF: " path
+        return(_): r
+    ]
+    vec(_tdr_entities): ""
+    vec(_tdr_skipped): ""
+    set(tula_dxf_bad): false
+    set(_tdr_section): ""
+    set(_tdr_kind): ""
+    vec(_tdr_codes): ""
+    vec(_tdr_values): ""
+    # POLYLINE ... VERTEX ... SEQEND state
+    set(_tdr_poly): false
+    vec(_tdr_poly_pts): ""
+    set(_tdr_poly_closed): false
+    set(_tdr_pairs): 0
+    set(_tdr_error): ""
+    set(_tdr_go): true
+    while(_): _tdr_go [
+        read_line(_tdr_code_line): _tdr_h
+        read_line(_tdr_value): _tdr_h
+        if(_): {_tdr_code_line = null} [
+            set(_tdr_go): false
+            set(_tdr_value): "EOF"
+            set(_tdr_code): 0
+        ]
+        elif(_): {_tdr_value = null} [
+            set(_tdr_error): "DXF ends in the middle of a group"
+            set(_tdr_go): false
+        ]
+        else(_): [
+            str_to_number(_tdr_code): _tdr_code_line
+            str_trim(_tdr_value): _tdr_value
+            set(_tdr_pairs): {_tdr_pairs + 1}
+            if(_): {_tdr_code = null} [
+                if(_): {_tdr_pairs = 1} [
+                    set(_tdr_error): "Not an ASCII DXF file (binary DXF is not supported)"
+                ]
+                else(_): [
+                    set(_tdr_error): "Malformed DXF group code"
+                ]
+                set(_tdr_go): false
+            ]
+        ]
+        if(_): {_tdr_error = "" && _tdr_code = 0} [
+            # A 0 group ends the record collected so far.
+            if(_): {_tdr_section = "ENTITIES" && _tdr_kind != ""} [
+                if(_): {_tdr_kind = "POLYLINE"} [
+                    set(_tdr_poly): true
+                    vec(_tdr_poly_pts): ""
+                    tula_dxf_num(_tdr_flags): _tdr_codes _tdr_values 70 0
+                    set(_tdr_poly_closed): {_tdr_flags % 2 = 1}
+                ]
+                elif(_): {_tdr_kind = "VERTEX" && _tdr_poly} [
+                    tula_dxf_num(_tdr_vx): _tdr_codes _tdr_values 10 0
+                    tula_dxf_num(_tdr_vy): _tdr_codes _tdr_values 20 0
+                    push(_): _tdr_poly_pts _tdr_vx
+                    push(_): _tdr_poly_pts _tdr_vy
+                ]
+                elif(_): {_tdr_kind = "SEQEND" && _tdr_poly} [
+                    vec(_tdr_pe): ""
+                    push(_): _tdr_pe "POLYLINE"
+                    push(_): _tdr_pe _tdr_poly_closed
+                    push(_): _tdr_pe _tdr_poly_pts
+                    push(_): _tdr_entities _tdr_pe
+                    set(_tdr_poly): false
+                ]
+                else(_): [
+                    tula_dxf_entity(_tdr_e): _tdr_kind _tdr_codes _tdr_values
+                    if(_): {_tdr_e = null} [
+                        push(_): _tdr_skipped _tdr_kind
+                    ]
+                    else(_): [
+                        # its linetype and line weight (more.su)
+                        tl_dxf_take_props(_): _tdr_e _tdr_codes _tdr_values
+                        push(_): _tdr_entities _tdr_e
+                    ]
+                ]
+            ]
+            if(_): {_tdr_kind = "SECTION"} [
+                tula_dxf_str(_tdr_section): _tdr_codes _tdr_values 2 ""
+            ]
+            if(_): {_tdr_value = "ENDSEC"} [
+                set(_tdr_section): ""
+            ]
+            set(_tdr_kind): _tdr_value
+            if(_): {_tdr_value = "ENDSEC" || _tdr_value = "EOF"} [
+                set(_tdr_kind): ""
+            ]
+            if(_): {_tdr_value = "EOF"} [
+                set(_tdr_go): false
+            ]
+            vec(_tdr_codes): ""
+            vec(_tdr_values): ""
+        ]
+        elif(_): {_tdr_error = ""} [
+            push(_): _tdr_codes _tdr_code
+            push(_): _tdr_values _tdr_value
+        ]
+    ]
+    close_file(_): _tdr_h
+    if(_): {_tdr_error = "" && tula_dxf_bad} [
+        set(_tdr_error): "Malformed number in DXF"
+    ]
+    if(_): {_tdr_error != ""} [
+        set(r): _tdr_error
+        return(_): r
+    ]
+    vec(r): ""
+    push(_): r _tdr_entities
+    push(_): r _tdr_skipped
+]
+
+# "3 unsupported entities skipped (SPLINE x2, INSERT)"
+tula_skip_text(r): names [
+    vec(_tst_kinds): ""
+    vec(_tst_counts): ""
+    len(_tst_n): names
+    set(_tst_i): 0
+    while(_): {_tst_i < _tst_n} [
+        at(_tst_name): names _tst_i
+        len(_tst_k): _tst_kinds
+        set(_tst_j): 0
+        set(_tst_at): {0 - 1}
+        while(_): {_tst_j < _tst_k} [
+            at(_tst_x): _tst_kinds _tst_j
+            if(_): {_tst_x = _tst_name} [
+                set(_tst_at): _tst_j
+            ]
+            set(_tst_j): {_tst_j + 1}
+        ]
+        if(_): {_tst_at < 0} [
+            push(_): _tst_kinds _tst_name
+            push(_): _tst_counts 1
+        ]
+        else(_): [
+            at(_tst_c): _tst_counts _tst_at
+            set(_tst_counts): _tst_at {_tst_c + 1}
+        ]
+        set(_tst_i): {_tst_i + 1}
+    ]
+    str_from_int(_tst_total): _tst_n
+    concat(r): _tst_total " unsupported entities skipped ("
+    len(_tst_k): _tst_kinds
+    set(_tst_j): 0
+    while(_): {_tst_j < _tst_k} [
+        at(_tst_x): _tst_kinds _tst_j
+        at(_tst_c): _tst_counts _tst_j
+        if(_): {_tst_j > 0} [
+            concat(r): r ", "
+        ]
+        concat(r): r _tst_x
+        if(_): {_tst_c > 1} [
+            str_from_int(_tst_cs): _tst_c
+            concat(r): r " x" _tst_cs
+        ]
+        set(_tst_j): {_tst_j + 1}
+    ]
+    concat(r): r ")"
+]
+
+tula_load_body(r): [
+    set(r): 0
+    set(_tlb_box): tula_path?
+    gettext(_tlb_path): _tlb_box
+    if(_): {_tlb_path = ""} [
+        tula_set_status(_): "Enter a DXF filename before loading"
+        return(_): r
+    ]
+    tula_dxf_read(_tlb_result): _tlb_path
+    typeof(_tlb_type): _tlb_result
+    if(_): {_tlb_type = "string"} [
+        tula_set_status(_): _tlb_result
+        set(r): 1
+        return(_): r
+    ]
+    at(_tlb_entities): _tlb_result 0
+    at(_tlb_skipped): _tlb_result 1
+    tl_gui_after_load(_tlb_entities): _tlb_path _tlb_entities
+    # INSERTs are read now (more.su); the rest are kept for saving
+    vec(_tlb_left): ""
+    len(_tlb_sk): _tlb_skipped
+    set(_tlb_j): 0
+    while(_): {_tlb_j < _tlb_sk} [
+        at(_tlb_x): _tlb_skipped _tlb_j
+        if(_): {_tlb_x != "INSERT"} [ push(_): _tlb_left _tlb_x ]
+        set(_tlb_j): {_tlb_j + 1}
+    ]
+    set(_tlb_skipped): _tlb_left
+    len(_tlb_n): _tlb_entities
+    if(_): {_tlb_n > TULA_MAX_ENTITIES} [
+        tula_set_status(_): "DXF has more objects than Tula can hold"
+        set(r): 1
+        return(_): r
+    ]
+    set(tula_entities): _tlb_entities!
+    tula_mark_saved(_):
+    vec(_tlb_none): ""
+    set(tula_anchor): _tlb_none!
+    tula_fit_body(_):
+    str_from_int(_tlb_ns): _tlb_n
+    concat(_tlb_msg): "Loaded " _tlb_ns " object(s) from " _tlb_path
+    len(_tlb_ns2): _tlb_skipped
+    if(_): {_tlb_ns2 > 0} [
+        tula_skip_text(_tlb_skip): _tlb_skipped
+        concat(_tlb_msg): _tlb_msg "; " _tlb_skip ", kept for saving"
+    ]
+    tula_set_status(_): _tlb_msg
+]
+
+tulaload(result): [
+    uilock(_):
+    tula_fit_view(_tl_fitted):
+    tula_load_body(result):
+    uiunlock(_):
+    tula_menu_refresh(_):
+]
+
+# --- application entry ----------------------------------------------------
+# Run directly:  ussr src/tula/tula.su [drawing.dxf]
+# Scripts that $include tula.su do not get this init; __MAIN__ is defined
+# only for the file ussr was started with.
+$ifdef __MAIN__
+tula_app_pointer(result): canvas x y [
+    tulaclick(_): canvas x y
+]
+
+tula_app_menu(result): canvas x y [
+    tulamenu(_): canvas x y
+]
+
+tula_app_motion(result): canvas x y [
+    tsc_motion(_): canvas x y
+]
+
+# the crosshair needs the "motion" event and a hidden system cursor;
+# a runtime without them keeps the arrow
+tula_scope_on(r): canvas [
+    set(r): 0
+    on(_): canvas "motion" "tula_app_motion"
+    canvascursor(_): canvas "hidden"
+    # the overlay natives: moves redraw only the crosshair
+    canvaskeep(_): canvas
+    canvasback(_): canvas
+    set(tula_fast): true!
+    canvaspen(_): canvas 0
+    set(tula_pen): true!
+]
+
+tula_app_wheel(result): canvas x y direction [
+    tulawheel(_): canvas x y direction
+]
+
+tula_app_key(result): window key [
+    set(result): 0
+    if(_): {key = 341 || key = 345} [
+        set(tula_clip_ctrl): true!
+        return(result): result
+    ]
+    set(ctrl): tula_clip_ctrl?
+    if(_): {ctrl && (key = 67 || key = 88 || key = 86)} [
+        getfocus(focus): window
+        set(field): tula_path?
+        getenv(os): "OS"
+        if(_): {os = "Moscow" && focus != field} [
+            uilock(_):
+            tula_label_clipboard(_): key
+            uiunlock(_):
+        ]
+        return(result): result
+    ]
+    tulakey(_): window key
+]
+
+tula_app_keyup(r): window key [
+    if(_): {key = 341 || key = 345} [ set(tula_clip_ctrl): false! ]
+]
+
+tula_app_focus(r): window focused [
+    if(_): {focused = 0} [ set(tula_clip_ctrl): false! ]
+]
+
+init(result): arg_count arg_values [
+    set(result): 0
+    if(_): {arg_count > 1} [
+        print(_): "usage: ussr tula.su [drawing.dxf]"
+        set(result): 2
+        return(_): result
+    ]
+    set(_tla_file): "drawing.dxf"
+    if(_): {arg_count = 1} [
+        at(_tla_file): arg_values 0
+    ]
+    createwindow(window): "Tula 2D CAD" 1100 800
+    textbox(filename): window _tla_file
+    label(status): window ""
+    tulainitialize(canvas): window status filename
+    tulatoolbar(_): window
+    on(_): canvas "pointer" "tula_app_pointer"
+    on(_): canvas "menu" "tula_app_menu"
+    on(_): canvas "wheel" "tula_app_wheel"
+    set(tula_clip_ctrl): false!
+    on(_): window "key" "tula_app_key"
+    on(_): window "keyup" "tula_app_keyup"
+    on(_): window "focus" "tula_app_focus"
+    on(_): window "close" "tula_quit"
+    try(_): "tula_scope_on" canvas
+    set(_tla_fast): tula_fast?
+    if(_): {_tla_fast = false} [
+        tula_set_status(_): "This ussr is older than Tula's crosshair: rebuild it (src/petersburg.c) for a fast cursor"
+    ]
+    pack(_): canvas true
+    maximize(_): window
+    run(_):
+    # Open the drawing named on the command line once the canvas has a size.
+    if(_): {arg_count = 1} [
+        sleep(_): 200
+        tulaload(_):
+    ]
+    tsc_loop(_): window
+]
+$endif

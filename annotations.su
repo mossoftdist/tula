@@ -1,0 +1,340 @@
+# Interactive text and dimension tools. Keep dimensions as one entity
+# until DXF export expands them into their lines and label.
+tula_annotation_tool(r): tool [
+    set(r): {tool = "text" || tool = "linear dimension" || tool = "diameter dimension"}
+]
+
+tula_annotation_add(r): entity message [
+    set(r): 0
+    set(entities): tula_entities?
+    len(n): entities
+    if(_): {n >= TULA_MAX_ENTITIES} [
+        tula_set_status(_): "Drawing is full"
+        return(r): r
+    ]
+    tl_gui_doc(doc):
+    tl_checkpoint(_): doc
+    tula_add_entity(_): entity
+    vec(empty): ""
+    set(tula_anchor): empty!
+    tula_redraw(_):
+    tula_set_status(_): message
+]
+
+# The dialog callbacks share a small state table with the waiting tool.
+tula_label_accept(r): widget [
+    set(r): 0
+    set(dialog): tula_label_dialog?
+    btget(done): dialog "done"
+    if(_): done [ return(r): r ]
+    btget(box): dialog "box"
+    gettext(text): box
+    str_trim(trimmed): text
+    if(_): {trimmed = ""} [
+        btget(hint): dialog "hint"
+        settext(_): hint "Enter a label before choosing OK."
+        setfocus(_): box
+        return(r): r
+    ]
+    btput(_): dialog "text" text
+    btput(_): dialog "done" true
+]
+
+tula_label_cancel(r): widget [
+    set(r): 0
+    set(dialog): tula_label_dialog?
+    btput(_): dialog "done" true
+]
+
+tula_label_key(r): window key [
+    set(r): 0
+    if(_): {key = 256} [ tula_label_cancel(_): window ]
+    elif(_): {key = 257 || key = 335} [
+        set(dialog): tula_label_dialog?
+        btget(cancel): dialog "cancel"
+        getfocus(focused): window
+        if(_): {focused = cancel} [ tula_label_cancel(_): window ]
+        else(_): [ tula_label_accept(_): window ]
+    ]
+]
+
+tula_label_prompt(r): [
+    btree(dialog):
+    set(tula_label_dialog): dialog!
+    btput(_): dialog "text" ""
+    btput(_): dialog "done" false
+    createwindow(win): "Drawing label" 380 145
+    label(hint): win "Text to place in the drawing"
+    grid(_): hint 0 2 false
+    textbox(box): win ""
+    grid(_): box 1 2 false
+    button(ok): win "OK"
+    grid(_): ok 2 0 false
+    button(cancel): win "Cancel"
+    grid(_): cancel 2 1 false
+    btput(_): dialog "box" box
+    btput(_): dialog "hint" hint
+    btput(_): dialog "cancel" cancel
+    on(_): ok "click" "tula_label_accept"
+    on(_): cancel "click" "tula_label_cancel"
+    on(_): win "key" "tula_label_key"
+    setfocus(_): box
+    setmodal(_): win true
+    show(_): win
+    run(_):
+    btput(_): dialog "win" win
+    getenv(os): "OS"
+    set(waiting): true
+    while(_): waiting [
+        if(_): {os = "Moscow"} [ try(_): "petersburg_poll_events" ]
+        sleep(_): 20
+        btget(done): dialog "done"
+        alive(up): win
+        set(waiting): {done = false && up}
+    ]
+    btget(r): dialog "text"
+    if(_): up [
+        setmodal(_): win false
+        destroy(_): win
+    ]
+]
+
+# Pick a drawn circle by its edge, favoring the nearest outline.
+tula_annotation_hole(r): x y [
+    set(r): null
+    set(view): tula_view?
+    at(scale): view 2
+    set(best): {TULA_PICK_PIXELS / scale}
+    tl_gui_doc(doc):
+    set(entities): tula_entities?
+    len(n): entities
+    set(i): 0
+    while(_): {i < n} [
+        at(entity): entities i
+        at(kind): entity 0
+        tl_visible(visible): doc entity
+        if(_): {kind = "CIRCLE" && visible} [
+            at(cx): entity 1
+            at(cy): entity 2
+            at(radius): entity 3
+            tl_dist(d): cx cy x y
+            abs(gap): {d - radius}
+            if(_): {radius > 0 && gap <= best} [
+                set(best): gap
+                set(r): entity
+            ]
+        ]
+        set(i): {i + 1}
+    ]
+]
+
+tula_annotation_click(r): tool x y [
+    set(r): 0
+    if(_): {tool = "text"} [
+        set(text): tula_label_text?
+        if(_): {text = ""} [
+            tula_set_status(_): "Choose Text to enter a label"
+            return(r): r
+        ]
+        tl_text_e(entity): x y TULA_LABEL_HEIGHT text
+        tula_annotation_add(r): entity "Text added; click again to repeat, or choose Text for a new label"
+        return(r): r
+    ]
+    set(points): tula_anchor?
+    len(n): points
+    if(_): {tool = "diameter dimension"} [
+        if(_): {n = 0} [
+            tula_annotation_hole(hole): x y
+            if(_): {hole = null} [
+                tula_set_status(_): "Click the edge of a circle or hole"
+                return(r): r
+            ]
+            at(cx): hole 1
+            at(cy): hole 2
+            at(radius): hole 3
+            push(_): points cx
+            push(_): points cy
+            push(_): points radius
+            tula_redraw(_):
+            tula_set_status(_): "Click to position the diameter label"
+            return(r): r
+        ]
+        at(cx): points 0
+        at(cy): points 1
+        at(radius): points 2
+        tl_dist(distance): cx cy x y
+        if(_): {distance = 0} [
+            tula_set_status(_): "Place the label away from the center"
+            return(r): r
+        ]
+        set(edge_x): {cx + (x - cx) * radius / distance}
+        set(edge_y): {cy + (y - cy) * radius / distance}
+        tl_dim(entity): "diameter" cx cy edge_x edge_y x y ""
+        tula_annotation_add(r): entity "Diameter dimension added"
+        return(r): r
+    ]
+    if(_): {n < 4} [
+        if(_): {n = 2} [
+            at(ax): points 0
+            at(ay): points 1
+            if(_): {ax = x && ay = y} [
+                tula_set_status(_): "Choose a different second point"
+                return(r): r
+            ]
+        ]
+        push(_): points x
+        push(_): points y
+        tula_redraw(_):
+        if(_): {n = 0} [ tula_set_status(_): "Click the second measured point" ]
+        else(_): [ tula_set_status(_): "Click to offset the dimension line" ]
+        return(r): r
+    ]
+    at(ax): points 0
+    at(ay): points 1
+    at(bx): points 2
+    at(by): points 3
+    tl_dim(entity): "aligned" ax ay bx by x y ""
+    tula_annotation_add(r): entity "Linear dimension added"
+]
+
+tula_drafting_font(r): [
+    vec(paths): ""
+    getenv(root): "USSR_HOME"
+    if(_): {root != null && root != ""} [
+        concat(path): root "/fonts/pobeda.ttf"
+        push(_): paths path
+        concat(path): root "/fonts/dejavu/DejaVuSansMono.ttf"
+        push(_): paths path
+    ]
+    push(_): paths "fonts/pobeda.ttf"
+    push(_): paths "fonts/dejavu/DejaVuSansMono.ttf"
+    getenv(windows): "WINDIR"
+    if(_): {windows != null && windows != ""} [
+        concat(path): windows "/Fonts/consola.ttf"
+        push(_): paths path
+        concat(path): windows "/Fonts/arial.ttf"
+        push(_): paths path
+    ]
+    push(_): paths "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
+    push(_): paths "/usr/share/fonts/truetype/liberation2/LiberationMono-Regular.ttf"
+    set(r): 0
+    len(n): paths
+    set(i): 0
+    while(_): {i < n && r = 0} [
+        at(path): paths i
+        file_exists(found): path
+        if(_): found [ loadfont(r): path ]
+        set(i): {i + 1}
+    ]
+]
+
+tula_label_pixels(r): height [
+    set(r): {height * 1.4}
+    if(_): {r < 1} [ set(r): 1 ]
+    if(_): {r > 1000} [ set(r): 1000 ]
+]
+
+tula_label_bitmap_scale(r): height [
+    str_trunc(r): {height / 7 + 0.5}
+    if(_): {r < 1} [ set(r): 1 ]
+    if(_): {r > 16} [ set(r): 16 ]
+]
+
+# The insertion point and text metrics match the drawn label.
+tula_label_preview(r): canvas x y color [
+    set(text): tula_label_text?
+    if(_): {text = ""} [ return(r): 0 ]
+    set(view): tula_view?
+    at(scale): view 2
+    set(height): {TULA_LABEL_HEIGHT * scale}
+    tula_label_pixels(px): height
+    set(prefix): 0
+    str_starts(diameter): text "%%c"
+    if(_): diameter [
+        set(prefix): {2 * px * 0.24 + 3}
+        len(n): text
+        slice(text): text 3 {n - 3}
+    ]
+    set(font): tula_draft_font?
+    if(_): {font > 0} [
+        fontwidth(width): font px text
+        fontheight(box_height): font px
+        set(top): {y - 0.9 * px}
+    ]
+    else(_): [
+        tula_label_bitmap_scale(bitmap_scale): height
+        len(n): text
+        set(width): {n * 7 * bitmap_scale}
+        set(box_height): {7 * bitmap_scale}
+        set(top): {y - box_height}
+    ]
+    if(_): {top + box_height < y} [ set(box_height): {y - top} ]
+    canvasrect(r): canvas {x - 1} {top - 1} {width + prefix + 2} {box_height + 2} color
+]
+
+# Render DXF's diameter escape as a circle with a slash, independent of
+# whether the local font has a diameter glyph. Other lettering uses the
+# scalable, geometric Pobeda outline font.
+tula_drafting_label(r): canvas x y height text ink [
+    set(r): 0
+    tula_label_pixels(px): height
+    str_starts(diameter): text "%%c"
+    if(_): diameter [
+        set(radius): {px * 0.24}
+        set(cx): {x + radius + 1}
+        set(cy): {y - radius - 1}
+        canvascircle(_): canvas cx cy radius ink
+        canvasline(_): canvas {cx - radius} {cy + radius} {cx + radius} {cy - radius} ink
+        set(x): {x + 2 * radius + 3}
+        len(n): text
+        slice(text): text 3 {n - 3}
+    ]
+    set(font): tula_draft_font?
+    if(_): {font != null && font > 0} [
+        canvasfonttext(r): canvas x {y - 0.9 * px} text ink font px
+    ]
+    else(_): [
+        tula_label_bitmap_scale(scale): height
+        canvastextscale(r): canvas x {y - 7 * scale} text ink scale
+    ]
+]
+
+# Drawing labels can travel to other apps as plain text. Paste arms the
+# text tool so the user chooses the label's position in the drawing.
+tula_label_clipboard(r): key [
+    set(r): 0
+    if(_): {key = 86} [
+        desktop_clipboard_read(text): "text"
+        if(_): {text = null || text = ""} [ return(r): r ]
+        re_replace(text): "[\\r\\n\\t]+" text " "
+        set(tula_label_text): text!
+        tula_tool_body(r): "text"
+        return(r): r
+    ]
+    tula_sel(selected):
+    set(entities): tula_entities?
+    len(n): selected
+    vec(labels): ""
+    vec(indexes): ""
+    set(i): 0
+    while(_): {i < n} [
+        at(index): selected i
+        at(entity): entities index
+        at(kind): entity 0
+        if(_): {kind = "TEXT"} [
+            at(text): entity 4
+            push(_): labels text
+            push(_): indexes index
+        ]
+        set(i): {i + 1}
+    ]
+    str_join(text): labels "\n"
+    if(_): {text = ""} [ return(r): r ]
+    desktop_clipboard_write(saved): "text" text text
+    if(_): {saved != 0} [ return(r): r ]
+    if(_): {key = 88} [
+        tula_sel_set(_): indexes
+        tula_sel_erase(_):
+    ]
+    else(_): [ tula_set_status(_): "Label copied" ]
+]
